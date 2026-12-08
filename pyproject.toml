@@ -22,3 +22,9 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+notebook = [
+    "ipykernel==7.4.0",
+    "jupyterlab==4.6.6",
+]

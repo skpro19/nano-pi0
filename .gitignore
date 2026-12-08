@@ -13,8 +13,11 @@ __pycache__/
 .ipynb_checkpoints/
 .coverage
 htmlcov/
+.virtual_documents/
+*.nbconvert.ipynb
 
-# Local notes, datasets, simulator checkout, and generated runs
+# Local notebooks, notes, datasets, simulator checkout, and generated runs
+/notebooks/
 /notes/
 /datasets/
 /third_party/LIBERO/

@@ -1,5 +1,9 @@
 # Project instructions
 
+## Working scope
+
+- Do not implement anything unless explicitly asked by the user.
+
 ## Readability and Python style
 
 - Prioritize readable code over brevity. Keep modules small and cohesive; put standalone utilities in `scripts/` and tests in `tests/`.

@@ -14,7 +14,8 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Local datasets, simulator checkout, and generated runs
+# Local notes, datasets, simulator checkout, and generated runs
+/notes/
 /datasets/
 /third_party/LIBERO/
 /outputs/

@@ -1,6 +1,6 @@
 # Nano π₀
 
-See the [implementation plan](notes/pi0_implementation_and_libero_plan.md). Step 1 checks that a recorded LIBERO-Spatial demo succeeds when its actions are replayed in the simulator. It runs headlessly; no GPU or model weights are needed.
+This project starts by checking that a recorded LIBERO-Spatial demo succeeds when its actions are replayed in the simulator. The check runs headlessly; no GPU or model weights are needed.
 
 ## Setup
 

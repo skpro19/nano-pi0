@@ -1,0 +1,20 @@
+# Local environment and secrets
+/.venv/
+/.env
+/.env.*
+!/.env.example
+
+# Python, test, and notebook artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+
+# Local datasets, simulator checkout, and generated runs
+/datasets/
+/third_party/LIBERO/
+/outputs/

@@ -1,0 +1,24 @@
+# Project instructions
+
+## Readability and Python style
+
+- Prioritize readable code over brevity. Keep modules small and cohesive; put standalone utilities in `scripts/` and tests in `tests/`.
+- Prefer keyword-only arguments for functions and methods with multiple parameters.
+- Do not use `@dataclass` or Ruff.
+
+## Environment and simulator
+
+- Use `uv` with the project-local Python 3.12 `.venv`. Use `uv add` for dependencies, `uv sync --locked` for setup, and `uv run` for scripts and tests.
+- Before changing simulator code, inspect the pinned LIBERO source in `third_party/LIBERO/` and the installed robosuite or MuJoCo source as relevant. Use Context7 if available, otherwise consult official upstream docs. Do not change simulator dependency pins without checking replay compatibility.
+- Keep `.venv/`, `datasets/`, `third_party/LIBERO/`, and `outputs/` out of Git. Do not depend on a sibling project for local data or code.
+- Preserve replay's isolated `LIBERO_CONFIG_PATH`; do not overwrite the user's `~/.libero` configuration.
+
+## Design and verification
+
+- Keep the implementation plan in `notes/pi0_implementation_and_libero_plan.md` and setup instructions in `README.md`.
+- Implement the policy and action expert here; reuse pretrained VLM weights, not an existing π₀ policy checkpoint or LeRobot training pipeline.
+- Keep automated tests dependency-light and noninteractive. For simulator changes, verify `uv run --locked scripts/replay_libero_demo.py` succeeds. Open the viewer only when explicitly requested.
+
+## Git
+
+- When asked to commit, use a single-line Conventional Commit without a scope, such as `fix: restore initial state before replaying actions`. Do not add a body unless requested or rewrite published history without permission.

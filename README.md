@@ -17,6 +17,8 @@ git -C third_party/LIBERO checkout --detach 8f1084e3132a39270c3a13ebe37270a43ece
 
 Place the [official LIBERO-Spatial HDF5 demonstrations](https://github.com/Lifelong-Robot-Learning/LIBERO#datasets) in `datasets/libero_spatial/`. The local dataset and LIBERO checkout are ignored by Git, so a fresh checkout needs both setup steps. No sibling project is required.
 
+For interactive data exploration, see [Notebooks](notebooks/README.md). JupyterLab is optional.
+
 ## Replay one demonstration
 
 ```sh

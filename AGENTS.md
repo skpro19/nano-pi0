@@ -15,6 +15,34 @@
   ```
 
   Call it as `project(hidden_states=hidden, d_model=128)`, not `project(hidden, 128)`. Skip the `*` for trivial single-parameter helpers where it adds only noise (`def relu(x)`).
+- Wrap a signature only when it does not fit on one line. When wrapped, put exactly one parameter per line and keep the closing `)` on the line of the last parameter — never on its own line, and never pack several parameters onto one line.
+
+  ```python
+  # Correct
+  def sinusoidal_embed(
+      *,
+      values: torch.Tensor,
+      d_model: int,
+      base: float = 1e-3):
+      ...
+
+  # Also correct: short enough to fit on one line
+  def relu(x):
+      ...
+
+  # Wrong: closing parenthesis on its own line
+  def sinusoidal_embed(
+      *,
+      values: torch.Tensor,
+      d_model: int,
+  ):
+      ...
+
+  # Wrong: several parameters share a line
+  def sinusoidal_embed(
+      *, values: torch.Tensor, d_model: int, base: float = 1e-3):
+      ...
+  ```
 - Do not use `@dataclass` or Ruff.
 
 ## Environment and simulator

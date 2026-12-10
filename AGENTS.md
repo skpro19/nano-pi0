@@ -7,7 +7,14 @@
 ## Readability and Python style
 
 - Prioritize readable code over brevity. Keep modules small and cohesive; put standalone utilities in `scripts/` and tests in `tests/`.
-- Prefer keyword-only arguments for functions and methods with multiple parameters.
+- Pass named (keyword-only) parameters when that is not overkill; use a bare `*` in the signature to enforce it.
+
+  ```python
+  def project(*, hidden_states: torch.Tensor, d_model: int) -> torch.Tensor:
+      ...
+  ```
+
+  Call it as `project(hidden_states=hidden, d_model=128)`, not `project(hidden, 128)`. Skip the `*` for trivial single-parameter helpers where it adds only noise (`def relu(x)`).
 - Do not use `@dataclass` or Ruff.
 
 ## Environment and simulator

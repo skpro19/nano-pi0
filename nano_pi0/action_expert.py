@@ -25,25 +25,28 @@ class ActionExpert(nn.Module):
         self.d_model = d_model
         self.nhead = nhead
 
-        self.decoder_layer = nn.TransformerDecoderLayer(d_model=self.d_model,
-                                                        nhead=self.nhead,
-                                                        dim_feedforward=2048, 
-                                                        dropout=0.1,
-                                                        batch_first=True,
-                                                        norm_first=True)
+        decoder_layer = nn.TransformerDecoderLayer(d_model=self.d_model,
+                                                    dim_feedforward=4 * self.d_model,
+                                                    nhead=self.nhead,
+                                                    dropout=0.1,
+                                                    batch_first=True,
+                                                    norm_first=True,
+                                                    )
         self.num_layers = num_layers
-        self.decoder =  nn.TransformerDecoder(decoder_layer= self.decoder_layer, num_layers = self.num_layers)
+        self.decoder =  nn.TransformerDecoder(decoder_layer= decoder_layer, 
+                                            num_layers = self.num_layers,
+                                            norm=nn.LayerNorm(self.d_model))
 
 
         self.d_vlm = d_vlm
         self.robot_state_dim = robot_state_dim
         self.action_dim = action_dim
 
-        # project to d_model
         self.vlm_projection = nn.Linear(self.d_vlm, self.d_model)
         self.robot_state_projection = nn.Linear(self.robot_state_dim, self.d_model)
-        self.noisy_action_projection = nn.Linear(self.action_dim, self.d_model)
-        self.tau_projection = nn.Linear(1, self.d_model)
+        self.noisy_action_projection = nn.Linear(self.action_dim, self.d_model)        
+        self.velocity_head = nn.Linear(self.d_model, self.action_dim    )
+
 
     def forward(self, 
                 *,
@@ -71,11 +74,13 @@ class ActionExpert(nn.Module):
         noisy_actions_tokens = self.noisy_action_projection(noisy_actions)
         noisy_actions_tokens = pos_embed_actions(actions=noisy_actions_tokens, d_model=self.d_model)
         noisy_action_tokens = noisy_actions_tokens + tau_embedded
-        
         print(f"noisy_actions_tokens.shape => {noisy_actions_tokens.shape}")
 
-        # tgt
+        # memory
+        memory = torch.concat([vlm_tokens_projected, proprio_tokens], dim=1)
+        
+        out = self.decoder(tgt=noisy_action_tokens, memory=memory)
 
+        velocity = self.velocity_head(out)
 
-
-        return 0
+        return velocity

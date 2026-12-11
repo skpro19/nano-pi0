@@ -16,6 +16,9 @@ htmlcov/
 .virtual_documents/
 *.nbconvert.ipynb
 
+# Local planning documents
+/GOALS.md
+
 # Local notebooks, notes, datasets, simulator checkout, and generated runs
 /notebooks/
 /notes/

@@ -9,7 +9,7 @@ import torch
 # from notebooks.test import noisy_actions
 
 
-def sinusoidal_embed_tau(
+def pos_embed_tau(
     *,
     tau: torch.Tensor, # (B,)
     d_model: int,
@@ -41,24 +41,24 @@ def sinusoidal_embed_tau(
 
 
 
-def sinusodial_embed_noisy_actions(
+def pos_embed_actions(
     *, 
-    projected_noisy_actions: torch.Tensor, # (B, chunk_size, d_model)
+    actions: torch.Tensor, # (B, chunk_size, d_model)
     d_model:int, 
     base:float = 10):
 
     """ encodes noisy actions tokens with sinusoidal positional embeddings """
 
-    if projected_noisy_actions.ndim != 3: 
-        raise ValueError(f"noisy_actions must be a 3D tensor, got {projected_noisy_actions.shape}")
+    if actions.ndim != 3: 
+        raise ValueError(f"noisy_actions must be a 3D tensor, got {actions.shape}")
 
     # generate embeddings for one batch, then broadcast across batches
-    B = projected_noisy_actions.shape[0]
-    chunk_size = projected_noisy_actions.shape[1]
+    B = actions.shape[0]
+    chunk_size = actions.shape[1]
 
-    p = torch.arange(chunk_size, device=projected_noisy_actions.device).unsqueeze(1)
+    p = torch.arange(chunk_size, device=actions.device).unsqueeze(1)
 
-    indexes = torch.arange(d_model // 2, device=projected_noisy_actions.device)
+    indexes = torch.arange(d_model // 2, device=actions.device)
     
     theta_p_i = torch.pow(base, (2 * indexes / d_model))
    
@@ -67,9 +67,9 @@ def sinusodial_embed_noisy_actions(
 
     embedding = torch.concat([sin_theta_p_i, cos_theta_p_i], dim=1)
 
-    embedded_noisy_actions = projected_noisy_actions + embedding
+    pos_embed_actions = actions + embedding
 
-    return embedded_noisy_actions
+    return pos_embed_actions
 
 
 

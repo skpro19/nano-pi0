@@ -1,0 +1,81 @@
+import torch 
+import torch.nn as nn 
+
+from nano_pi0.config import (
+        ACTION_CHUNK_SIZE, 
+        ROBOT_STATE_DIM, 
+        ACTION_DIM
+    )
+
+from nano_pi0.embeddings import pos_embed_actions, pos_embed_tau
+
+class ActionExpert(nn.Module):
+
+    
+    def __init__(self,
+                *,
+                nhead:int =4, 
+                d_model:int =128, 
+                d_vlm:int = 256, 
+                robot_state_dim: int = ROBOT_STATE_DIM,
+                action_dim:int = ACTION_DIM, 
+                num_layers:int = 10):
+        
+        super().__init__()
+        self.d_model = d_model
+        self.nhead = nhead
+
+        self.decoder_layer = nn.TransformerDecoderLayer(d_model=self.d_model,
+                                                        nhead=self.nhead,
+                                                        dim_feedforward=2048, 
+                                                        dropout=0.1,
+                                                        batch_first=True,
+                                                        norm_first=True)
+        self.num_layers = num_layers
+        self.decoder =  nn.TransformerDecoder(decoder_layer= self.decoder_layer, num_layers = self.num_layers)
+
+
+        self.d_vlm = d_vlm
+        self.robot_state_dim = robot_state_dim
+        self.action_dim = action_dim
+
+        # project to d_model
+        self.vlm_projection = nn.Linear(self.d_vlm, self.d_model)
+        self.robot_state_projection = nn.Linear(self.robot_state_dim, self.d_model)
+        self.noisy_action_projection = nn.Linear(self.action_dim, self.d_model)
+        self.tau_projection = nn.Linear(1, self.d_model)
+
+    def forward(self, 
+                *,
+                vlm_tokens: torch.Tensor,  # (B, num_tokens, d_vlm)
+                robot_state: torch.Tensor, # (B, robot_state_dim)
+                noisy_actions: torch.Tensor, # (B, action_chunk_size, action_dim)
+                tau: torch.Tensor): # (B,)
+    
+        # [vlm tokens] reproject
+        vlm_tokens_projected = self.vlm_projection(vlm_tokens)
+        
+        print(f"vlm_tokens_projected.shape => {vlm_tokens_projected.shape}")
+        
+        # [proprioception] project to d_model + add token dimension
+        proprio_projected = self.robot_state_projection(robot_state)
+        proprio_tokens = proprio_projected.unsqueeze(1)
+        print(f"proprio_tokens.shape => {proprio_tokens.shape}")
+
+        # [tau] generate positional embeddings
+        tau_embedded = pos_embed_tau(tau = tau, d_model = self.d_model)
+        tau_embedded = tau_embedded.unsqueeze(1)
+        print(f"tau_embedded.shape => {tau_embedded.shape}")
+
+        # # [noisy actions] reproject + pos-embed + tau-embeddings
+        noisy_actions_tokens = self.noisy_action_projection(noisy_actions)
+        noisy_actions_tokens = pos_embed_actions(actions=noisy_actions_tokens, d_model=self.d_model)
+        noisy_action_tokens = noisy_actions_tokens + tau_embedded
+        
+        print(f"noisy_actions_tokens.shape => {noisy_actions_tokens.shape}")
+
+        # tgt
+
+
+
+        return 0

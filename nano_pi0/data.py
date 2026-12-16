@@ -5,7 +5,13 @@ import h5py
 import torch
 from torch.utils.data import Dataset
 
-from nano_pi0.config import ACTION_CHUNK_SIZE
+from nano_pi0.config import (
+    ACTION_CHUNK_SIZE,
+    ACTION_DIM,
+    CAMERA_OBS_KEYS,
+    ROBOT_STATE_DIM,
+    ROBOT_STATE_OBS_KEY,
+)
 
 DEFAULT_HDF5 = (
     Path(__file__).resolve().parents[1]
@@ -13,7 +19,6 @@ DEFAULT_HDF5 = (
     / "libero_spatial"
     / "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate_demo.hdf5"
 )
-
 
 class LiberoSpatialDataset(Dataset):
 
@@ -25,16 +30,30 @@ class LiberoSpatialDataset(Dataset):
             data = file["data"]
 
             # recover dimensions from demo_0
-            action_dim      = data["demo_0/actions"].shape[1] # (98, 7)
-            robot_states_dim = data["demo_0/robot_states"].shape[1] # (98, 10)
-            top_cam_res     = data["demo_0/obs/agentview_rgb"].shape[1] # (98, 128, 128, 3)
-            wrist_cam_res   = data["demo_0/obs/eye_in_hand_rgb"].shape[1] # (98, 128, 128, 3)
+            action_dim          = data["demo_0/actions"].shape[1] # (98, 7)
+            robot_states_dim    = data[f"demo_0/{ROBOT_STATE_OBS_KEY}"].shape[1] # (98, 9)
+            if action_dim != ACTION_DIM:
+                raise ValueError(
+                    f"Expected {ACTION_DIM}-dim actions, got {action_dim}"
+                )
+            if robot_states_dim != ROBOT_STATE_DIM:
+                raise ValueError(
+                    f"Expected {ROBOT_STATE_DIM}-dim robot_states, got {robot_states_dim}"
+                )
+            camera_res = {
+                obs_key: data[f"demo_0/obs/{obs_key}"].shape[1]
+                for obs_key in CAMERA_OBS_KEYS
+            }
 
-            # accumalators
+            # define accumalators
             self.actions_padded     = torch.zeros(0, action_dim, dtype=torch.float32)
             self.robot_states       = torch.zeros(0, robot_states_dim, dtype=torch.float32)
-            self.top_cam            = torch.zeros(0, top_cam_res, top_cam_res, 3, dtype=torch.uint8)
-            self.wrist_cam          = torch.zeros(0, wrist_cam_res, wrist_cam_res, 3, dtype=torch.uint8)
+            self.cameras = {
+                obs_key: torch.zeros(
+                    0, camera_res[obs_key], camera_res[obs_key], 3, dtype=torch.uint8
+                )
+                for obs_key in CAMERA_OBS_KEYS
+            }
             self.is_padded          = torch.zeros(0, dtype=torch.bool)
 
             actions = torch.zeros(0, action_dim, dtype=torch.float32)
@@ -43,6 +62,7 @@ class LiberoSpatialDataset(Dataset):
             self.actions_offset = torch.zeros(0, dtype=torch.int64)
             # [start_idx, end_idx] of each demo
             self.cum_size  = []
+            
             # per-sample provenance
             self.episode    = []
             self.t          = torch.zeros(0, dtype=torch.int64)
@@ -52,9 +72,13 @@ class LiberoSpatialDataset(Dataset):
             for idx, key in enumerate(data.keys()):
 
                 demo_action          =  torch.from_numpy(data[f"{key}/actions"][:]).to(torch.float32)
-                robot_states         =  torch.from_numpy(data[f"{key}/robot_states"][:]).to(torch.float32)
-                top_cam              =  torch.from_numpy(data[f"{key}/obs/agentview_rgb"][:]).to(torch.uint8)
-                wrist_cam            =  torch.from_numpy(data[f"{key}/obs/eye_in_hand_rgb"][:]).to(torch.uint8)
+                robot_states         =  torch.from_numpy(data[f"{key}/{ROBOT_STATE_OBS_KEY}"][:]).to(torch.float32)
+                camera_frames = {
+                    obs_key: torch.from_numpy(
+                        data[f"{key}/obs/{obs_key}"][:]
+                    ).to(torch.uint8)
+                    for obs_key in CAMERA_OBS_KEYS
+                }
 
                 prev_sz_actions     = actions.shape[0]
                 actions             = torch.concat([actions, demo_action], dim=0)
@@ -64,7 +88,6 @@ class LiberoSpatialDataset(Dataset):
                 self.actions_padded = torch.concat([self.actions_padded, demo_action_padded], dim=0)
 
                 # update padding
-
                 padding =  torch.full((demo_action_padded.shape[0],), False, dtype=torch.bool)
                 padding[1-H:] = True
                 self.is_padded = torch.concat([self.is_padded, padding], dim=0)
@@ -85,11 +108,11 @@ class LiberoSpatialDataset(Dataset):
                 # update robot_state
                 self.robot_states    = torch.concat([self.robot_states, robot_states], dim=0)
 
-                # update top_cam
-                self.top_cam    = torch.concat([self.top_cam, top_cam], dim=0)
-
-                # update wrist_cam
-                self.wrist_cam  = torch.concat([self.wrist_cam, wrist_cam], dim=0)
+                # update camera frames
+                for obs_key, frames in camera_frames.items():
+                    self.cameras[obs_key] = torch.concat(
+                        [self.cameras[obs_key], frames], dim=0
+                    )
 
     def __getitem__(self, idx):
 
@@ -99,8 +122,8 @@ class LiberoSpatialDataset(Dataset):
             "instructions": self.instructions,
             "actions": self.actions_padded[idx + offset: idx + offset + self.H],
             "robot_states": self.robot_states[idx],
-            "top_cam": self.top_cam[idx],
-            "wrist_cam": self.wrist_cam[idx],
+            "top_cam": self.cameras["agentview_rgb"][idx],
+            "wrist_cam": self.cameras["eye_in_hand_rgb"][idx],
             "episode": self.episode[idx],
             "t": int(self.t[idx]),
             "is_padded": self.is_padded[idx + offset: idx + offset + self.H],

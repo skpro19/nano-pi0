@@ -12,3 +12,6 @@ ACTION_CHUNK_SIZE = 50
 # action expert params
 DECODER_LAYERS = 10 
 D_MODEL = 128 
+
+# constants
+EPS = 1e-8

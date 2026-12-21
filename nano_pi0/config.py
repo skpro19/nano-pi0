@@ -24,6 +24,11 @@ ROBOT_STATE_OBS_KEY = "robot_states"
 # action expert params
 DECODER_LAYERS = 10 
 D_MODEL = 128 
+D_VLM = 256
+D_MODEL = 128
 
 # constants
 EPS = 1e-8 # for numerical stability
+
+# VLM constants
+MAX_NEW_TOKENS = 64

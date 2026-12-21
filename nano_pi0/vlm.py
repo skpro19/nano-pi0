@@ -1,6 +1,7 @@
 import torch
 from torch import nn
 from transformers import AutoProcessor, AutoModelForImageTextToText
+from typing import Tuple, List
 
 class SmolVLM2Wrapper(nn.Module):
 
@@ -30,19 +31,18 @@ class SmolVLM2Wrapper(nn.Module):
 
     def forward(self,
                 *,
-                instructions: str,
-                images: tuple[torch.Tensor, ...]):
+                instructions: List[str],
+                images: Tuple[torch.Tensor, ...]):
         
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"{instructions}"},
-                    {"type": "image"},
-                    {"type": "image"},            
-                ]
-            },
-        ]
+        # messages = [] 
+        messages = [[{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"{instruction}"},
+                        {"type": "image"},
+                        {"type": "image"},            
+                    ]
+            }] for instruction in instructions]
 
         # str => `'<|im_start|>User: pick up the ball!<image><image><end_of_utterance>\n'`
         prompt = self.processor.apply_chat_template(
@@ -53,12 +53,37 @@ class SmolVLM2Wrapper(nn.Module):
             # return_tensors="pt",
         )
 
-        # [H, W, C] => [C, H, W]
-        images = tuple(image.permute(2,0,1) for image in images)
+        # print(f"type(prompt): {type(prompt)}")
+        # print(f"len(prompt): {len(prompt)}")
+        # print(f"prompt => ")
+        # for text in prompt:
+        #     print(f"{text}")
+        
+        # [B, H, W, C] => [B, C, H, W]; then one list of cameras per batch row for the processor.
+        cameras_nchw = tuple(image.permute(0, 3, 1, 2) for image in images)
+        # Example with three samples and two cameras:
+        # [
+        #     [Tensor(C, H, W), Tensor(C, H, W)],  # Sample 0
+        #     [Tensor(C, H, W), Tensor(C, H, W)],  # Sample 1
+        #     [Tensor(C, H, W), Tensor(C, H, W)],  # Sample 2
+        # ]
+        images_for_processor: list[list[torch.Tensor]] = [
+            list(sample) for sample in zip(*cameras_nchw, strict=True)
+        ]
+
+        print(f"type(images_for_processor): {type(images_for_processor)}")
+        print(f"len(images_for_processor): {len(images_for_processor)}")
+        print(
+            f"images_for_processor[0][0].shape: {images_for_processor[0][0].shape} "
+            f"images_for_processor[1][0].shape: {images_for_processor[1][0].shape}"
+        )
+
         # inputs.keys => ['input_ids', 'attention_mask', 'pixel_values', 'pixel_mask']
         inputs = self.processor(text=prompt, 
-                                images=images, 
+                                images=images_for_processor,
+                                images_kwargs={"size": {"longest_edge": 512}},
                                 add_special_tokens=False, 
+                                padding=True,
                                 return_tensors="pt").to(self.model.device)
 
         # self.model.model => backbone 
@@ -69,3 +94,5 @@ class SmolVLM2Wrapper(nn.Module):
         attention_mask = inputs["attention_mask"]
         
         return vlm_tokens, attention_mask
+
+        return 0

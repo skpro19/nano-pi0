@@ -3,6 +3,7 @@
 /.env
 /.env.*
 !/.env.example
+/.fdignore
 
 # Python, test, and notebook artifacts
 __pycache__/
@@ -19,9 +20,10 @@ htmlcov/
 # Local planning documents
 /GOALS.md
 
-# Local notebooks, notes, datasets, simulator checkout, and generated runs
+# Local notebooks, notes, docs, datasets, simulator checkout, and generated runs
 /notebooks/
 /notes/
+/docs/
 /datasets/
 /third_party/LIBERO/
 /outputs/

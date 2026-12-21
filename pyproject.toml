@@ -12,6 +12,7 @@ dependencies = [
     "h5py==3.16.0",
     "matplotlib==3.11.2",
     "mujoco==3.2.7",
+    "num2words>=0.5.14",
     "numba==0.68.1",
     "numpy==2.2.6",
     "pyyaml==6.0.3",
@@ -20,6 +21,7 @@ dependencies = [
     "termcolor==3.3.0",
     "torch==2.14.0+cu126",
     "torchvision==0.29.1+cu126",
+    "transformers>=5.27.1",
 ]
 
 [tool.pyright]

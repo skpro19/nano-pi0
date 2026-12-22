@@ -22,10 +22,10 @@ CAMERA_OBS_KEYS = ("agentview_rgb", "eye_in_hand_rgb")
 ROBOT_STATE_OBS_KEY = "robot_states"
 
 # action expert params
-DECODER_LAYERS = 10 
-D_MODEL = 128 
-D_VLM = 256
-D_MODEL = 128
+DECODER_NHEAD: int = 4
+DECODER_LAYERS: int = 10
+D_MODEL: int = 128
+D_VLM: int = 256
 
 # constants
 EPS = 1e-8 # for numerical stability

@@ -2,11 +2,13 @@ import torch
 import torch.nn as nn 
 
 from nano_pi0.config import (
-        ACTION_CHUNK_SIZE, 
-        ROBOT_STATE_DIM, 
+        ACTION_CHUNK_SIZE,
+        ROBOT_STATE_DIM,
         ACTION_DIM,
         D_VLM,
-        D_MODEL
+        D_MODEL,
+        DECODER_NHEAD,
+        DECODER_LAYERS,
     )
 
 from nano_pi0.embeddings import pos_embed_actions, pos_embed_tau
@@ -16,12 +18,12 @@ class ActionExpert(nn.Module):
     
     def __init__(self,
                 *,
-                nhead:int =4, 
-                d_model:int =D_MODEL, 
-                d_vlm:int = D_VLM, 
+                nhead: int = DECODER_NHEAD,
+                d_model: int = D_MODEL,
+                d_vlm: int = D_VLM,
                 robot_state_dim: int = ROBOT_STATE_DIM,
-                action_dim:int = ACTION_DIM, 
-                num_layers:int = 10):
+                action_dim: int = ACTION_DIM,
+                num_layers: int = DECODER_LAYERS):
         
         super().__init__()
         self.d_model = d_model
@@ -53,6 +55,7 @@ class ActionExpert(nn.Module):
     def forward(self, 
                 *,
                 vlm_tokens: torch.Tensor,  # (B, num_tokens, d_vlm)
+                vlm_attention_mask: torch.Tensor, # (B, num_tokens)
                 robot_state: torch.Tensor, # (B, robot_state_dim)
                 noisy_actions: torch.Tensor, # (B, action_chunk_size, action_dim)
                 tau: torch.Tensor): # (B,)
@@ -81,7 +84,12 @@ class ActionExpert(nn.Module):
         # memory
         memory = torch.concat([vlm_tokens_projected, proprio_tokens], dim=1)
         
-        out = self.decoder(tgt=noisy_action_tokens, memory=memory)
+        # append proprioception mask
+        vlm_attention_mask = ~vlm_attention_mask.bool()
+        proprio_attention_mask = torch.zeros((proprio_tokens.shape[0], proprio_tokens.shape[1]), dtype=torch.bool, device=vlm_attention_mask.device)
+        memory_attention_mask = torch.concat([vlm_attention_mask, proprio_attention_mask], dim=1)
+        # print(f"vlm_attention_mask.shape => [{vlm_attention_mask.shape}] | memory_attention_mask.shape => [{memory_attention_mask.shape}]")
+        out = self.decoder(tgt=noisy_action_tokens, memory=memory, memory_key_padding_mask=memory_attention_mask)
 
         velocity = self.velocity_head(out)
 

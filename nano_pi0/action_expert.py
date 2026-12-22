@@ -55,7 +55,7 @@ class ActionExpert(nn.Module):
     def forward(self, 
                 *,
                 vlm_tokens: torch.Tensor,  # (B, num_tokens, d_vlm)
-                vlm_attention_mask: torch.Tensor, # (B, num_tokens)
+                vlm_key_padding_mask: torch.Tensor,  # (B, num_tokens), True for padding
                 robot_state: torch.Tensor, # (B, robot_state_dim)
                 noisy_actions: torch.Tensor, # (B, action_chunk_size, action_dim)
                 tau: torch.Tensor): # (B,)
@@ -84,12 +84,14 @@ class ActionExpert(nn.Module):
         # memory
         memory = torch.concat([vlm_tokens_projected, proprio_tokens], dim=1)
         
-        # append proprioception mask
-        vlm_attention_mask = ~vlm_attention_mask.bool()
-        proprio_attention_mask = torch.zeros((proprio_tokens.shape[0], proprio_tokens.shape[1]), dtype=torch.bool, device=vlm_attention_mask.device)
-        memory_attention_mask = torch.concat([vlm_attention_mask, proprio_attention_mask], dim=1)
-        # print(f"vlm_attention_mask.shape => [{vlm_attention_mask.shape}] | memory_attention_mask.shape => [{memory_attention_mask.shape}]")
-        out = self.decoder(tgt=noisy_action_tokens, memory=memory, memory_key_padding_mask=memory_attention_mask)
+        # The proprioception token is always visible.
+        proprio_padding_mask = vlm_key_padding_mask.new_zeros(proprio_tokens.shape[:2])
+        memory_key_padding_mask = torch.cat([vlm_key_padding_mask, proprio_padding_mask], dim=1)
+        out = self.decoder(
+            tgt=noisy_action_tokens,
+            memory=memory,
+            memory_key_padding_mask=memory_key_padding_mask,
+        )
 
         velocity = self.velocity_head(out)
 

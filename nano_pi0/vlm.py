@@ -71,12 +71,12 @@ class SmolVLM2Wrapper(nn.Module):
             list(sample) for sample in zip(*cameras_nchw, strict=True)
         ]
 
-        print(f"type(images_for_processor): {type(images_for_processor)}")
-        print(f"len(images_for_processor): {len(images_for_processor)}")
-        print(
-            f"images_for_processor[0][0].shape: {images_for_processor[0][0].shape} "
-            f"images_for_processor[1][0].shape: {images_for_processor[1][0].shape}"
-        )
+        # print(f"type(images_for_processor): {type(images_for_processor)}")
+        # print(f"len(images_for_processor): {len(images_for_processor)}")
+        # print(
+        #     f"images_for_processor[0][0].shape: {images_for_processor[0][0].shape} "
+        #     f"images_for_processor[1][0].shape: {images_for_processor[1][0].shape}"
+        # )
 
         # inputs.keys => ['input_ids', 'attention_mask', 'pixel_values', 'pixel_mask']
         inputs = self.processor(text=prompt, 

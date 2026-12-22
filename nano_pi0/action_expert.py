@@ -54,9 +54,10 @@ class ActionExpert(nn.Module):
 
     def forward(self, 
                 *,
+                is_padded: torch.Tensor, # (B,action_chunk_size)
                 vlm_tokens: torch.Tensor,  # (B, num_tokens, d_vlm)
                 vlm_key_padding_mask: torch.Tensor,  # (B, num_tokens), True for padding
-                robot_state: torch.Tensor, # (B, robot_state_dim)
+                robot_states: torch.Tensor, # (B, robot_state_dim)
                 noisy_actions: torch.Tensor, # (B, action_chunk_size, action_dim)
                 tau: torch.Tensor): # (B,)
     
@@ -66,7 +67,7 @@ class ActionExpert(nn.Module):
         # print(f"vlm_tokens_projected.shape => {vlm_tokens_projected.shape}")
         
         # [proprioception] project to d_model + add token dimension
-        proprio_projected = self.robot_state_projection(robot_state)
+        proprio_projected = self.robot_state_projection(robot_states)
         proprio_tokens = proprio_projected.unsqueeze(1)
         # print(f"proprio_tokens.shape => {proprio_tokens.shape}")
 
@@ -87,10 +88,12 @@ class ActionExpert(nn.Module):
         # The proprioception token is always visible.
         proprio_padding_mask = vlm_key_padding_mask.new_zeros(proprio_tokens.shape[:2])
         memory_key_padding_mask = torch.cat([vlm_key_padding_mask, proprio_padding_mask], dim=1)
+
         out = self.decoder(
             tgt=noisy_action_tokens,
             memory=memory,
             memory_key_padding_mask=memory_key_padding_mask,
+            tgt_key_padding_mask=is_padded,
         )
 
         velocity = self.velocity_head(out)

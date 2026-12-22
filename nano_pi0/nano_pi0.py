@@ -23,10 +23,10 @@ class NanoPi0(nn.Module):
         cam_obs: tuple[torch.Tensor, ...],
         noisy_actions: torch.Tensor,
         tau: torch.Tensor):
-        vlm_tokens, vlm_attention_mask = self.vlm(instructions=instructions, images=cam_obs)
+        vlm_tokens, vlm_key_padding_mask = self.vlm(instructions=instructions, images=cam_obs)
 
         vlm_tokens = vlm_tokens.to(dtype=self.action_expert.vlm_projection.weight.dtype)
-        vlm_key_padding_mask = ~vlm_attention_mask.bool()
+        vlm_key_padding_mask = ~vlm_key_padding_mask.bool()
 
         return self.action_expert(
             vlm_tokens=vlm_tokens,

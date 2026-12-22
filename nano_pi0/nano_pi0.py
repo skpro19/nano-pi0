@@ -19,7 +19,8 @@ class NanoPi0(nn.Module):
         self,
         *,
         instructions: list[str],
-        robot_state: torch.Tensor,
+        is_padded: torch.Tensor,
+        robot_states: torch.Tensor,
         cam_obs: tuple[torch.Tensor, ...],
         noisy_actions: torch.Tensor,
         tau: torch.Tensor):
@@ -29,9 +30,10 @@ class NanoPi0(nn.Module):
         vlm_key_padding_mask = ~vlm_key_padding_mask.bool()
 
         return self.action_expert(
+            is_padded=is_padded,
             vlm_tokens=vlm_tokens,
             vlm_key_padding_mask=vlm_key_padding_mask,
-            robot_state=robot_state,
+            robot_states=robot_states,
             noisy_actions=noisy_actions,
             tau=tau,
         )

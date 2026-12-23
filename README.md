@@ -16,10 +16,12 @@ uv run --locked tensorboard --logdir outputs/tensorboard
 ```
 
 Open <http://localhost:6006> and select **Time Series**. Select both `<run_id>/train`
-and `<run_id>/val` to overlay training and validation on `epoch/loss` and each
-breakdown chart. Older event files still use separate tags for each split.
+and `<run_id>/val` to overlay the two `epoch/loss` series. The other two default
+series are `train/loss` and `train/grad_norm`, both plotted by optimizer step.
+Existing runs retain their original metrics.
 
-In `configs/train.yaml`, each breakdown can be enabled independently:
+Additional diagnostics are off by default. To opt in, enable the desired
+breakdowns in `configs/train.yaml` before starting training. For example:
 
 ```yaml
 diagnostics:

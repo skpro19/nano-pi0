@@ -26,9 +26,9 @@ tensorboard:
   log_every_n_steps: 1
 
 diagnostics:
-  loss_by_tau: true
-  loss_by_action_component: true
-  loss_by_horizon: true
+  loss_by_tau: false
+  loss_by_action_component: false
+  loss_by_horizon: false
   conditioning:
-    enabled: true
+    enabled: false
     every_n_epochs: 5

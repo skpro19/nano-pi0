@@ -45,7 +45,6 @@ def train_one_epoch(
                 writer=writer,
                 step=global_step,
                 loss=loss.item(),
-                lr=optimizer.param_groups[0]["lr"],
                 grad_norm=grad_norm.item(),
             )
 

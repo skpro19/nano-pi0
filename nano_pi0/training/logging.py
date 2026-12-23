@@ -59,10 +59,9 @@ def tensorboard_writer(
         yield SplitWriters(train=train, val=val)
 
 
-def log_step(*, writer, step, loss, lr, grad_norm):
-    """Report a completed optimizer update using its global step."""
+def log_step(*, writer, step, loss, grad_norm):
+    """Log loss and gradient norm at the completed optimizer step."""
     writer.train.add_scalar("train/loss", loss, step)
-    writer.train.add_scalar("train/learning_rate", lr, step)
     writer.train.add_scalar("train/grad_norm", grad_norm, step)
 
 

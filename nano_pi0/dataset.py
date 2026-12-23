@@ -5,7 +5,7 @@ import h5py
 import torch
 from torch.utils.data import Dataset
 
-from nano_pi0.config import (
+from nano_pi0.constants import (
     ACTION_CHUNK_SIZE,
     ACTION_DIM,
     CAMERA_OBS_KEYS,

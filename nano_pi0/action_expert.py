@@ -1,7 +1,7 @@
 import torch 
 import torch.nn as nn 
 
-from nano_pi0.config import (
+from nano_pi0.constants import (
         ACTION_CHUNK_SIZE,
         ROBOT_STATE_DIM,
         ACTION_DIM,

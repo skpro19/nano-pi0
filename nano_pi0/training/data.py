@@ -1,5 +1,6 @@
 """Prepare training datasets, loaders and normalization statistics."""
 
+import hashlib
 import random
 
 import torch
@@ -21,6 +22,11 @@ def split_episodes(*, dataset, fraction: float, seed: int):
 
     rng = random.Random(seed)
     validation_episodes = set(rng.sample(episodes, validation_count))
+    return _partition(dataset=dataset, validation_episodes=validation_episodes)
+
+
+def _partition(*, dataset, validation_episodes):
+    """Preserve source frame order when rebuilding either subset."""
     train_indices = []
     validation_indices = []
     for idx, episode in enumerate(dataset.episode):
@@ -49,23 +55,61 @@ def fit_normalizer(*, dataset, sample_indices):
     )
 
 
-def build_data(config):
-    """Build both loaders and fit statistics on training frames only."""
+def episode_split(*, train_loader, val_loader):
+    """Record episode assignments and fingerprint the loaded data once per run."""
+    if val_loader is None:
+        dataset = train_loader.dataset
+        validation_ids = []
+    else:
+        dataset = train_loader.dataset.dataset
+        validation_ids = list(dict.fromkeys(dataset.episode[i] for i in val_loader.dataset.indices))
+    validation_set = set(validation_ids)
+    train_ids = [key for key in dict.fromkeys(dataset.episode) if key not in validation_set]
+
+    # Include ordering, camera contents and chunk layout, not just generic demo IDs.
+    digest = hashlib.sha256()
+    digest.update(repr((dataset.episode, dataset.instructions, dataset.H)).encode())
+    for tensor in (dataset.actions_padded, dataset.robot_states, *dataset.cameras.values()):
+        digest.update(tensor.numpy())
+    return {"train": train_ids, "validation": validation_ids, "fingerprint": digest.hexdigest()}
+
+
+def loader_generators(*, train_loader, val_loader):
+    """Expose independent shuffle and worker seed streams for checkpointing."""
+    generators = {"train": train_loader.generator}
+    if isinstance(train_loader.sampler, RandomSampler):
+        generators["sampler"] = train_loader.sampler.generator
+    if val_loader is not None:
+        generators["validation"] = val_loader.generator
+    return generators
+
+
+def build_data(config, *, checkpoint=None):
+    """Build loaders with either a new split and fit or the saved preprocessing."""
     dataset = LiberoSpatialDataset()
     seed = config["seed"]
     validation = config["validation"]
     if validation["enabled"]:
-        train_set, val_set = split_episodes(
-            dataset=dataset,
-            fraction=validation["fraction"],
-            seed=seed,
-        )
+        if checkpoint is None:
+            train_set, val_set = split_episodes(
+                dataset=dataset,
+                fraction=validation["fraction"],
+                seed=seed,
+            )
+        else:
+            train_set, val_set = _partition(
+                dataset=dataset,
+                validation_episodes=set(checkpoint["episode_split"]["validation"]),
+            )
         train_indices = train_set.indices
     else:
         train_set, val_set = dataset, None
         train_indices = list(range(len(dataset)))
 
-    normalizer = fit_normalizer(dataset=dataset, sample_indices=train_indices)
+    if checkpoint is None:
+        normalizer = fit_normalizer(dataset=dataset, sample_indices=train_indices)
+    else:
+        normalizer = Normalizer.from_state_dict(checkpoint["normalizer"])
     shared = {
         "batch_size": config["batch_size"],
         "num_workers": config["num_workers"],

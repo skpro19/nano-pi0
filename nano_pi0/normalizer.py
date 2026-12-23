@@ -7,13 +7,29 @@ class Normalizer:
             actions_mean: torch.Tensor,
             actions_std: torch.Tensor,
             robot_states_mean: torch.Tensor,
-            robot_states_std: torch.Tensor):
-     
+            robot_states_std: torch.Tensor,
+            eps: float = EPS):
+        """Keep the fitted per-dimension statistics and numerical offset together."""
         self.actions_mean = actions_mean
         self.actions_std = actions_std
         self.robot_states_mean = robot_states_mean
         self.robot_states_std = robot_states_std
-        self.eps = EPS
+        self.eps = eps
+
+    def state_dict(self):
+        """Export only tensors and scalars, not the normalizer object."""
+        return {
+            "actions_mean": self.actions_mean,
+            "actions_std": self.actions_std,
+            "robot_states_mean": self.robot_states_mean,
+            "robot_states_std": self.robot_states_std,
+            "eps": self.eps,
+        }
+
+    @classmethod
+    def from_state_dict(cls, state):
+        """Reconstruct the original transform without refitting on the dataset."""
+        return cls(**state)
         
     @classmethod
     def fit(cls, 

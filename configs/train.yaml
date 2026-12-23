@@ -13,7 +13,22 @@ validation:
   fraction: 0.1
   every_n_epochs: 1
 
+checkpoint:
+  enabled: true
+  save_dir: outputs/checkpoints
+  save_every_n_epochs: 1
+  save_best: true
+  resume_from: null
+
 tensorboard:
   enabled: true
   log_dir: outputs/tensorboard
   log_every_n_steps: 1
+
+diagnostics:
+  loss_by_tau: true
+  loss_by_action_component: true
+  loss_by_horizon: true
+  conditioning:
+    enabled: true
+    every_n_epochs: 5

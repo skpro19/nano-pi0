@@ -1,18 +1,24 @@
 import torch
 from torch import nn
 from transformers import AutoProcessor, AutoModelForImageTextToText
+from transformers.utils.hub import cached_file, extract_commit_hash
 from typing import Tuple, List
 
 class SmolVLM2Wrapper(nn.Module):
 
-    def __init__(self): 
-
+    def __init__(self, *, revision: str | None = None):
+        """Pin both the processor and frozen backbone to the same Hub snapshot."""
         super().__init__()
 
         self.model_path = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
-        self.processor = AutoProcessor.from_pretrained(self.model_path)
+        config_path = cached_file(self.model_path, "config.json", revision=revision)
+        self.revision = extract_commit_hash(config_path, None)
+        if not self.revision:
+            raise ValueError("Could not resolve the frozen VLM revision")
+        self.processor = AutoProcessor.from_pretrained(self.model_path, revision=self.revision)
         self.model = AutoModelForImageTextToText.from_pretrained(
             self.model_path,
+            revision=self.revision,
             dtype=torch.bfloat16,
             _attn_implementation="flash_attention_2"
         )

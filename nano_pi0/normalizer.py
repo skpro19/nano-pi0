@@ -1,5 +1,5 @@
 import torch
-from nano_pi0.config import EPS
+from nano_pi0.constants import EPS
 
 class Normalizer:
     def __init__(self, 

@@ -15,7 +15,7 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from nano_pi0.data import LiberoSpatialDataset
+from nano_pi0.dataset import LiberoSpatialDataset
 from nano_pi0.nano_pi0 import NanoPi0
 from nano_pi0.normalizer import Normalizer
 

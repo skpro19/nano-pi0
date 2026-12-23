@@ -141,11 +141,23 @@ class LoggingTests(unittest.TestCase):
                 log_epoch(writer=writer, epoch=2, train_loss=0.9, val_loss=None)
 
             run, = Path(directory).iterdir()
-            events = EventAccumulator(str(run)).Reload()
+            events = EventAccumulator(str(run / "train")).Reload()
+            val = EventAccumulator(str(run / "val")).Reload()
             for tag in ("train/loss", "train/learning_rate", "train/grad_norm"):
                 self.assertEqual([event.step for event in events.Scalars(tag)], [3])
             self.assertEqual([event.step for event in events.Scalars("epoch/loss")], [1, 2])
-            self.assertEqual([event.step for event in events.Scalars("epoch/val_loss")], [1])
+            self.assertEqual(val.Tags()["scalars"], ["epoch/loss"])
+            self.assertEqual([event.step for event in val.Scalars("epoch/loss")], [1])
+
+    def test_train_only_logging(self):
+        """Training without validation creates only the train run."""
+        with TemporaryDirectory() as directory:
+            settings = {"enabled": True, "log_dir": directory}
+            with tensorboard_writer(settings=settings, has_validation=False, run_id="test") as writer:
+                log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=None)
+                writer.flush()
+            run = Path(directory) / "test"
+            self.assertEqual(list(run.iterdir()), [run / "train"])
 
     def test_disabled_logging_creates_no_run(self):
         """A disabled writer must not create an event directory."""

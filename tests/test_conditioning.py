@@ -108,7 +108,7 @@ class ConditioningTests(unittest.TestCase):
             ) as writer:
                 log_epoch(writer=writer, epoch=4, train_loss=1., val_loss=1.)
                 log_epoch(writer=writer, epoch=5, train_loss=1., val_loss=1., conditioning=probe)
-            events = EventAccumulator(str(Path(root) / "probe")).Reload()
+            events = EventAccumulator(str(Path(root) / "probe" / "val")).Reload()
             event, = events.Tensors("custom_scalars__config__")
             layout = Layout.FromString(event.tensor_proto.string_val[0])
             charts = layout.category[-1].chart

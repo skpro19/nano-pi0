@@ -1,27 +1,23 @@
 """TensorBoard run setup and scalar reporting for training."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from nano_pi0.training.conditioning import MODALITIES, TAU_GROUPS
 from nano_pi0.training.config import PROJECT_ROOT
 
 
-def _chart_layout(*, groups, has_validation):
-    """Pair the two split tags in each TensorBoard Custom Scalars chart."""
-    layout = {}
-    if has_validation:
-        layout["Loss"] = {
-            "Training and validation": ["Multiline", ["epoch/loss", "epoch/val_loss"]]
-        }
-    titles = {"tau": "Flow time", "component": "Action component", "horizon": "Action horizon"}
-    splits = ("train", "val") if has_validation else ("train",)
-    for group, labels in groups.items():
-        charts = {}
-        for label in labels:
-            tags = [f"{group}/{split}/{label}" for split in splits]
-            charts[label.replace("_to_", " – ")] = ["Multiline", tags]
-        layout[titles[group]] = charts
-    return layout
+class SplitWriters:
+    """Keep split-specific event streams together for the training loop."""
+
+    def __init__(self, *, train, val):
+        self.train = train
+        self.val = val
+
+    def flush(self):
+        """Publish both splits at the end of each epoch."""
+        self.train.flush()
+        if self.val is not None:
+            self.val.flush()
 
 
 def _conditioning_charts():
@@ -44,31 +40,30 @@ def tensorboard_writer(
     settings,
     has_validation: bool,
     run_id: str,
-    groups=None,
     conditioning_enabled=False):
-    """Open the shared run directory, or skip TensorBoard when disabled."""
+    """Time Series overlays identical tags from the train and val runs."""
     if not settings["enabled"]:
         yield None
         return
 
     from torch.utils.tensorboard import SummaryWriter
 
-    log_dir = PROJECT_ROOT / settings["log_dir"]
-    with SummaryWriter(log_dir=str(log_dir / run_id)) as writer:
-        # Register the aggregate and diagnostic charts together, once per writer.
-        layout = _chart_layout(groups=groups or {}, has_validation=has_validation)
-        if has_validation and conditioning_enabled:
-            layout["Conditioning sensitivity"] = _conditioning_charts()
-        if layout:
-            writer.add_custom_scalars(layout)
-        yield writer
+    run_dir = PROJECT_ROOT / settings["log_dir"] / run_id
+    with ExitStack() as stack:
+        train = stack.enter_context(SummaryWriter(log_dir=str(run_dir / "train")))
+        val = None
+        if has_validation:
+            val = stack.enter_context(SummaryWriter(log_dir=str(run_dir / "val")))
+            if conditioning_enabled:
+                val.add_custom_scalars({"Conditioning sensitivity": _conditioning_charts()})
+        yield SplitWriters(train=train, val=val)
 
 
 def log_step(*, writer, step, loss, lr, grad_norm):
     """Report a completed optimizer update using its global step."""
-    writer.add_scalar("train/loss", loss, step)
-    writer.add_scalar("train/learning_rate", lr, step)
-    writer.add_scalar("train/grad_norm", grad_norm, step)
+    writer.train.add_scalar("train/loss", loss, step)
+    writer.train.add_scalar("train/learning_rate", lr, step)
+    writer.train.add_scalar("train/grad_norm", grad_norm, step)
 
 
 def log_epoch(
@@ -83,16 +78,18 @@ def log_epoch(
     """Report epoch means without filling in skipped validation epochs."""
     if writer is None:
         return
-    writer.add_scalar("epoch/loss", train_loss, epoch)
-    if val_loss is not None:
-        writer.add_scalar("epoch/val_loss", val_loss, epoch)
-
-    if conditioning is not None:
-        for tag, value in conditioning.compute().items():
-            writer.add_scalar(tag, value, epoch)
-
-    for split, diagnostics in (("train", train_diagnostics), ("val", val_diagnostics)):
+    for stream, loss, diagnostics in (
+        (writer.train, train_loss, train_diagnostics),
+        (writer.val, val_loss, val_diagnostics),
+    ):
+        if loss is None:
+            continue
+        stream.add_scalar("epoch/loss", loss, epoch)
         if diagnostics is not None:
             for group, means in diagnostics.compute().items():
                 for label, value in means.items():
-                    writer.add_scalar(f"{group}/{split}/{label}", value, epoch)
+                    stream.add_scalar(f"{group}/{label}", value, epoch)
+
+    if conditioning is not None:
+        for tag, value in conditioning.compute().items():
+            writer.val.add_scalar(tag, value, epoch)

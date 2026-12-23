@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import torch
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-from tensorboard.plugins.custom_scalar.layout_pb2 import Layout
 
 from nano_pi0.training.config import load_config, validate_config
 from nano_pi0.training.diagnostics import EpochDiagnostics, diagnostic_groups
@@ -90,8 +89,8 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertFalse(any(total.requires_grad for total in metric.totals.values()))
         self.assertEqual(len(metric.compute()["component"]), 3)
 
-    def test_tensorboard_layout_and_skipped_validation(self):
-        """Verify the serialized chart layout and both independent scalar histories."""
+    def test_tensorboard_tags_and_skipped_validation(self):
+        """Time Series needs matching tags but independent split histories."""
         train = EpochDiagnostics(groups=GROUPS, device="cpu")
         val = EpochDiagnostics(groups=GROUPS, device="cpu")
         for metric, value in ((train, 1.), (val, 2.)):
@@ -103,25 +102,20 @@ class DiagnosticsTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             settings = {"enabled": True, "log_dir": root}
             with tensorboard_writer(
-                settings=settings, has_validation=True, run_id="test", groups=GROUPS
+                settings=settings, has_validation=True, run_id="test"
             ) as writer:
                 log_epoch(writer=writer, epoch=1, train_loss=1., val_loss=None, train_diagnostics=train)
                 log_epoch(
                     writer=writer, epoch=2, train_loss=1., val_loss=2.,
                     train_diagnostics=train, val_diagnostics=val,
                 )
-            events = EventAccumulator(str(Path(root) / "test")).Reload()
-            layout_event, = events.Tensors("custom_scalars__config__")
-            layout = Layout.FromString(layout_event.tensor_proto.string_val[0])
-            pairs = [list(chart.multiline.tag) for group in layout.category for chart in group.chart]
-            self.assertEqual(len(pairs), 14)
-            for group, labels in GROUPS.items():
-                for label in labels:
-                    train_tag = f"{group}/train/{label}"
-                    val_tag = f"{group}/val/{label}"
-                    self.assertIn([train_tag, val_tag], pairs)
-                    self.assertEqual([(e.step, e.value) for e in events.Scalars(train_tag)], [(1, 1.), (2, 1.)])
-                    self.assertEqual([(e.step, e.value) for e in events.Scalars(val_tag)], [(2, 2.)])
+            run = Path(root) / "test"
+            for split, expected in (("train", [(1, 1.), (2, 1.)]), ("val", [(2, 2.)])):
+                events = EventAccumulator(str(run / split)).Reload()
+                for group, labels in GROUPS.items():
+                    for label in labels:
+                        points = events.Scalars(f"{group}/{label}")
+                        self.assertEqual([(e.step, e.value) for e in points], expected)
 
     def test_config_flags(self):
         """Reject misspelled settings and non-boolean switches."""

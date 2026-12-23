@@ -118,7 +118,10 @@ class CheckpointTests(unittest.TestCase):
         torch.testing.assert_close(actual_rng["numpy"][1:], expected_rng["numpy"][1:], rtol=0, atol=0)
         for key in ("train_loss", "val_loss", "best_val_loss", "episode_split"):
             self.assertEqual(result[key], reference[key])
-        events = EventAccumulator(str(self.root / "logs" / path.parent.name)).Reload()
+        run = self.root / "logs" / path.parent.name
+        events = EventAccumulator(str(run / "train")).Reload()
+        val = EventAccumulator(str(run / "val")).Reload()
+        self.assertEqual([e.step for e in val.Scalars("epoch/loss")], [1, 2, 3])
         self.assertEqual([e.step for e in events.Scalars("train/loss")], list(range(1, 10)))
         self.assertEqual([e.step for e in events.Scalars("epoch/loss")], [1, 2, 3])
 

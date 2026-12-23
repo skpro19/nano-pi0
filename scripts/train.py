@@ -61,7 +61,6 @@ def run_training(*, config, device):
         settings=logging,
         has_validation=val_loader is not None,
         run_id=run.run_id,
-        groups=groups,
         conditioning_enabled=probe_enabled,
     ) as writer:
         for epoch in range(run.start_epoch, config["epochs"] + 1):

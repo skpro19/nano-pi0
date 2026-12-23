@@ -15,9 +15,9 @@ Start TensorBoard in another terminal:
 uv run --locked tensorboard --logdir outputs/tensorboard
 ```
 
-Open <http://localhost:6006> and select **Custom Scalars**. The aggregate loss chart
-and 13 breakdown charts compare training and validation by completed epoch.
-The regular Scalars tab also shows each split separately.
+Open <http://localhost:6006> and select **Time Series**. Select both `<run_id>/train`
+and `<run_id>/val` to overlay training and validation on `epoch/loss` and each
+breakdown chart. Older event files still use separate tags for each split.
 
 In `configs/train.yaml`, each breakdown can be enabled independently:
 
@@ -33,9 +33,9 @@ diagnostics:
 
 | Chart group | Scalar tag prefix | Buckets |
 | --- | --- | --- |
-| Flow time | `tau/train/`, `tau/val/` | Five equal intervals from 0 to 1; internal boundaries start a new bucket |
-| Action component | `component/train/`, `component/val/` | Translation (indices 0–2), rotation (3–5), gripper (6) |
-| Action horizon | `horizon/train/`, `horizon/val/` | Five 10-step windows from 01–10 to 41–50 |
+| Flow time | `tau/` | Five equal intervals from 0 to 1; internal boundaries start a new bucket |
+| Action component | `component/` | Translation (indices 0–2), rotation (3–5), gripper (6) |
+| Action horizon | `horizon/` | Five 10-step windows from 01–10 to 41–50 |
 
 Each point is the mean squared velocity error in normalized action space across
 all valid scalar targets in the bucket. Padding is excluded. Empty buckets and

@@ -28,6 +28,13 @@ def make_settings(**overrides):
             "fraction": 0.1,
             "every_n_epochs": 1,
         },
+        "checkpoint": {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_epochs": 1,
+            "save_best": True,
+            "resume_from": None,
+        },
         "tensorboard": {
             "enabled": True,
             "log_dir": "outputs/tensorboard",
@@ -70,6 +77,7 @@ class ConfigTests(unittest.TestCase):
 
         for section, key in (
             ("validation", "fraction"),
+            ("checkpoint", "save_dir"),
             ("tensorboard", "log_dir"),
         ):
             settings = make_settings()
@@ -91,6 +99,14 @@ class ConfigTests(unittest.TestCase):
         ]:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.load_settings(**{key: value})
+
+        for key, value in [
+            ("enabled", 1), ("save_best", None), ("save_every_n_epochs", 0),
+            ("save_every_n_epochs", True), ("save_dir", ""), ("resume_from", 3),
+        ]:
+            checkpoint = {**make_settings()["checkpoint"], key: value}
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                self.load_settings(checkpoint=checkpoint)
 
         base_validation = make_settings()["validation"]
         base_tensorboard = make_settings()["tensorboard"]
@@ -119,7 +135,7 @@ class LoggingTests(unittest.TestCase):
         """Read back real events and ensure skipped validation produces no stale point."""
         with TemporaryDirectory() as directory:
             settings = {"enabled": True, "log_dir": directory}
-            with tensorboard_writer(settings=settings, has_validation=True) as writer:
+            with tensorboard_writer(settings=settings, has_validation=True, run_id="test") as writer:
                 log_step(writer=writer, step=3, loss=1.0, lr=0.001, grad_norm=2.0)
                 log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=0.0)
                 log_epoch(writer=writer, epoch=2, train_loss=0.9, val_loss=None)
@@ -135,7 +151,7 @@ class LoggingTests(unittest.TestCase):
         """A disabled writer must not create an event directory."""
         with TemporaryDirectory() as directory:
             settings = {"enabled": False, "log_dir": directory}
-            with tensorboard_writer(settings=settings, has_validation=False) as writer:
+            with tensorboard_writer(settings=settings, has_validation=False, run_id="test") as writer:
                 self.assertIsNone(writer)
                 log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=None)
             self.assertEqual(list(Path(directory).iterdir()), [])

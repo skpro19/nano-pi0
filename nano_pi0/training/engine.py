@@ -16,7 +16,8 @@ def train_one_epoch(
     device,
     global_step,
     writer,
-    log_interval):
+    log_interval,
+    diagnostics=None):
     """Run one training pass and return its loss and completed update count."""
     model.train()
     metric = EpochMSE(device)
@@ -27,6 +28,7 @@ def train_one_epoch(
             normalizer=normalizer,
             batch=batch,
             device=device,
+            diagnostics=diagnostics,
         )
         loss.backward()
 
@@ -51,7 +53,15 @@ def train_one_epoch(
 
 
 @torch.no_grad()
-def validate(*, model, normalizer, dataloader, device, seed: int):
+def validate(
+    *,
+    model,
+    normalizer,
+    dataloader,
+    device,
+    seed: int,
+    diagnostics=None,
+    conditioning=None):
     """Compare epochs with the same noise and flow times in eval mode."""
     model.eval()
     generator = torch.Generator(device=device).manual_seed(seed)
@@ -63,6 +73,8 @@ def validate(*, model, normalizer, dataloader, device, seed: int):
             batch=batch,
             device=device,
             noise_generator=generator,
+            diagnostics=diagnostics,
+            conditioning=conditioning,
         )
         metric.update(loss=loss, elements=elements)
     return metric.mean()

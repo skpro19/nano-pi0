@@ -9,11 +9,18 @@ from nano_pi0.action_expert import ActionExpert
 
 class NanoPi0(nn.Module):
 
-    def __init__(self):
+    def __init__(self, *, vlm_revision: str | None = None):
+        """Reuse the checkpoint's frozen VLM snapshot when resuming."""
         super().__init__()
 
-        self.vlm = SmolVLM2Wrapper()
+        self.vlm = SmolVLM2Wrapper(revision=vlm_revision)
         self.action_expert = ActionExpert()
+
+    def encode_observations(self, *, instructions, cam_obs):
+        """Prepare frozen visual context and its padding mask for the action expert."""
+        tokens, attention_mask = self.vlm(instructions=instructions, images=cam_obs)
+        tokens = tokens.to(dtype=self.action_expert.vlm_projection.weight.dtype)
+        return tokens, ~attention_mask.bool()
 
     def forward(
         self,
@@ -24,10 +31,10 @@ class NanoPi0(nn.Module):
         cam_obs: tuple[torch.Tensor, ...],
         noisy_actions: torch.Tensor,
         tau: torch.Tensor):
-        vlm_tokens, vlm_key_padding_mask = self.vlm(instructions=instructions, images=cam_obs)
-
-        vlm_tokens = vlm_tokens.to(dtype=self.action_expert.vlm_projection.weight.dtype)
-        vlm_key_padding_mask = ~vlm_key_padding_mask.bool()
+        """Predict action velocities from the current observations and noisy actions."""
+        vlm_tokens, vlm_key_padding_mask = self.encode_observations(
+            instructions=instructions, cam_obs=cam_obs
+        )
 
         return self.action_expert(
             is_padded=is_padded,

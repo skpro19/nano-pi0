@@ -136,14 +136,15 @@ class LoggingTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             settings = {"enabled": True, "log_dir": directory}
             with tensorboard_writer(settings=settings, has_validation=True, run_id="test") as writer:
-                log_step(writer=writer, step=3, loss=1.0, lr=0.001, grad_norm=2.0)
+                log_step(writer=writer, step=3, loss=1.0, grad_norm=2.0)
                 log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=0.0)
                 log_epoch(writer=writer, epoch=2, train_loss=0.9, val_loss=None)
 
             run, = Path(directory).iterdir()
             events = EventAccumulator(str(run / "train")).Reload()
             val = EventAccumulator(str(run / "val")).Reload()
-            for tag in ("train/loss", "train/learning_rate", "train/grad_norm"):
+            self.assertCountEqual(events.Tags()["scalars"], ["train/loss", "train/grad_norm", "epoch/loss"])
+            for tag in ("train/loss", "train/grad_norm"):
                 self.assertEqual([event.step for event in events.Scalars(tag)], [3])
             self.assertEqual([event.step for event in events.Scalars("epoch/loss")], [1, 2])
             self.assertEqual(val.Tags()["scalars"], ["epoch/loss"])

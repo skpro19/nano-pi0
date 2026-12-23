@@ -17,10 +17,11 @@ TOP_LEVEL_KEYS = (
     "persistent_workers",
     "epochs",
     "learning_rate",
+    "seed",
     "validation",
     "tensorboard",
 )
-VALIDATION_KEYS = ("enabled", "fraction", "every_n_epochs", "seed")
+VALIDATION_KEYS = ("enabled", "fraction", "every_n_epochs")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
 
@@ -69,6 +70,8 @@ def validate_config(config):
     lr = config["learning_rate"]
     if type(lr) not in (int, float) or not math.isfinite(lr) or lr <= 0:
         raise ValueError("learning_rate must be a positive finite number")
+    if type(config["seed"]) is not int:
+        raise ValueError("seed must be an integer")
 
     validation = config["validation"]
     if not isinstance(validation["enabled"], bool):
@@ -85,8 +88,8 @@ def validate_config(config):
         raise ValueError(
             "validation.every_n_epochs must be a positive integer"
         )
-    if type(validation["seed"]) is not int:
-        raise ValueError("validation.seed must be an integer")
+    if "seed" in validation:
+        raise ValueError("Remove validation.seed and use the top-level seed instead")
 
     tensorboard = config["tensorboard"]
     if not isinstance(tensorboard["enabled"], bool):

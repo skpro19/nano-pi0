@@ -1,0 +1,141 @@
+"""Regression tests for training configuration and TensorBoard reporting."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import yaml
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+from nano_pi0.training.config import load_config
+from nano_pi0.training.logging import log_epoch, log_step, tensorboard_writer
+
+
+def make_settings(**overrides):
+    """Return a complete YAML-ready config for tests."""
+    settings = {
+        "batch_size": 2,
+        "epochs": 1,
+        "learning_rate": 0.001,
+        "seed": 42,
+        "num_workers": 0,
+        "persistent_workers": False,
+        "shuffle": True,
+        "pin_memory": False,
+        "drop_last": False,
+        "validation": {
+            "enabled": True,
+            "fraction": 0.1,
+            "every_n_epochs": 1,
+        },
+        "tensorboard": {
+            "enabled": True,
+            "log_dir": "outputs/tensorboard",
+            "log_every_n_steps": 1,
+        },
+    }
+    settings.update(overrides)
+    return settings
+
+
+class ConfigTests(unittest.TestCase):
+    def load_mapping(self, settings):
+        """Load YAML that is independent of the user's current config."""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "train.yaml"
+            path.write_text(yaml.safe_dump(settings))
+            return load_config(path=path)
+
+    def load_settings(self, **overrides):
+        """Load a complete config with optional top-level overrides."""
+        return self.load_mapping(make_settings(**overrides))
+
+    def test_complete_config_is_loaded_without_defaults(self):
+        """Every value in the YAML should be returned unchanged."""
+        config = self.load_settings()
+
+        self.assertEqual(config["batch_size"], 2)
+        self.assertEqual(config["seed"], 42)
+        self.assertTrue(config["validation"]["enabled"])
+        self.assertNotIn("seed", config["validation"])
+        self.assertTrue(config["tensorboard"]["enabled"])
+        self.assertEqual(config["tensorboard"]["log_dir"], "outputs/tensorboard")
+
+    def test_missing_required_keys_fail(self):
+        """Both top-level and nested required settings must be present."""
+        settings = make_settings()
+        del settings["batch_size"]
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            self.load_mapping(settings)
+
+        for section, key in (
+            ("validation", "fraction"),
+            ("tensorboard", "log_dir"),
+        ):
+            settings = make_settings()
+            del settings[section][key]
+            with self.subTest(section=section, key=key):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.load_mapping(settings)
+
+    def test_invalid_settings_fail_before_training(self):
+        """Reject invalid numeric ranges, worker combinations and ambiguous flags."""
+        for key, value in [
+            ("batch_size", True), ("batch_size", 0), ("epochs", -1),
+            ("learning_rate", 0), ("learning_rate", float("nan")),
+            ("learning_rate", float("inf")), ("learning_rate", False),
+            ("seed", True), ("seed", "42"),
+            ("num_workers", -1), ("num_workers", 1.5), ("persistent_workers", True),
+            ("shuffle", "false"), ("pin_memory", 1), ("drop_last", None),
+            ("validation", []), ("tensorboard", "disabled"),
+        ]:
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                self.load_settings(**{key: value})
+
+        base_validation = make_settings()["validation"]
+        base_tensorboard = make_settings()["tensorboard"]
+        for key, value in [
+            ("enabled", "false"), ("fraction", 0), ("fraction", 1),
+            ("fraction", True), ("fraction", float("nan")),
+            ("every_n_epochs", 0), ("seed", 42),
+        ]:
+            validation = {**base_validation, key: value}
+            with self.subTest(section="validation", key=key, value=value):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.load_settings(validation=validation)
+
+        for key, value in [
+            ("enabled", 1), ("log_dir", None), ("log_dir", ""),
+            ("log_every_n_steps", 0), ("log_every_n_steps", True),
+        ]:
+            tensorboard = {**base_tensorboard, key: value}
+            with self.subTest(section="tensorboard", key=key, value=value):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.load_settings(tensorboard=tensorboard)
+
+
+class LoggingTests(unittest.TestCase):
+    def test_tensorboard_event_steps(self):
+        """Read back real events and ensure skipped validation produces no stale point."""
+        with TemporaryDirectory() as directory:
+            settings = {"enabled": True, "log_dir": directory}
+            with tensorboard_writer(settings=settings, has_validation=True) as writer:
+                log_step(writer=writer, step=3, loss=1.0, lr=0.001, grad_norm=2.0)
+                log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=0.0)
+                log_epoch(writer=writer, epoch=2, train_loss=0.9, val_loss=None)
+
+            run, = Path(directory).iterdir()
+            events = EventAccumulator(str(run)).Reload()
+            for tag in ("train/loss", "train/learning_rate", "train/grad_norm"):
+                self.assertEqual([event.step for event in events.Scalars(tag)], [3])
+            self.assertEqual([event.step for event in events.Scalars("epoch/loss")], [1, 2])
+            self.assertEqual([event.step for event in events.Scalars("epoch/val_loss")], [1])
+
+    def test_disabled_logging_creates_no_run(self):
+        """A disabled writer must not create an event directory."""
+        with TemporaryDirectory() as directory:
+            settings = {"enabled": False, "log_dir": directory}
+            with tensorboard_writer(settings=settings, has_validation=False) as writer:
+                self.assertIsNone(writer)
+                log_epoch(writer=writer, epoch=1, train_loss=1.0, val_loss=None)
+            self.assertEqual(list(Path(directory).iterdir()), [])

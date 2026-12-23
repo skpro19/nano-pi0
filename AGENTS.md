@@ -44,6 +44,7 @@
       ...
   ```
 - Do not use `@dataclass` or Ruff.
+- Add a short one-line comment or docstring for every important/core function and non-obvious logic block that you add or change.
 
 ## Environment and simulator
 

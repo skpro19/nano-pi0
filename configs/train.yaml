@@ -1,11 +1,17 @@
 batch_size: 20
 shuffle: true
-num_workers: 0
+num_workers: 4
 pin_memory: false
 drop_last: false
 persistent_workers: false
-epochs: 10
+epochs: 100
 learning_rate: 0.001
+seed: 42
+
+validation:
+  enabled: true
+  fraction: 0.1
+  every_n_epochs: 1
 
 tensorboard:
   enabled: true

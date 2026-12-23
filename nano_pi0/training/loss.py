@@ -1,0 +1,55 @@
+"""Shared flow-matching loss for training and validation."""
+
+import torch
+import torch.nn as nn
+
+
+def flow_matching_loss(
+    *,
+    model,
+    normalizer,
+    batch,
+    device,
+    noise_generator=None):
+    """Compute masked flow-matching velocity loss for one batch."""
+    norm_actions_padded, norm_robot_states = normalizer.normalize(
+        robot_states=batch["robot_states"],
+        actions_padded=batch["actions"],
+    )
+    norm_actions_padded = norm_actions_padded.to(device)
+    norm_robot_states = norm_robot_states.to(device)
+    cam_obs = (batch["agentview_rgb"].to(device), batch["eye_in_hand_rgb"].to(device))
+    is_padded = batch["is_padded"].to(device)
+
+    # Interpolate from noise to actions at one flow time per sample.
+    tau = torch.rand(
+        (norm_actions_padded.shape[0],),
+        device=device,
+        dtype=norm_actions_padded.dtype,
+        generator=noise_generator,
+    )
+    noise = torch.randn(
+        norm_actions_padded.shape,
+        device=device,
+        dtype=norm_actions_padded.dtype,
+        generator=noise_generator,
+    )
+    tau_ = tau[:, None, None]
+    noisy_actions = (1 - tau_) * noise + tau_ * norm_actions_padded
+
+    velocity = model(
+        instructions=batch["instructions"],
+        is_padded=is_padded,
+        robot_states=norm_robot_states,
+        cam_obs=cam_obs,
+        noisy_actions=noisy_actions,
+        tau=tau,
+    )
+    # True means padding for attention; invert it to select real targets.
+    valid_mask = ~is_padded
+    prediction = velocity[valid_mask]
+    target = norm_actions_padded[valid_mask] - noise[valid_mask]
+    if target.numel() == 0:
+        raise ValueError("Batch contains no valid action targets")
+    loss = nn.functional.mse_loss(prediction, target)
+    return loss, target.numel()

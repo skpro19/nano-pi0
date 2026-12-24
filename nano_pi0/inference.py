@@ -1,0 +1,135 @@
+""" inference script for the nano-pi0 """
+
+from nano_pi0.nano_pi0 import NanoPi0
+from pathlib import Path
+import torch
+from typing import Any
+from torch.utils.data import DataLoader
+
+from nano_pi0.action_expert import ACTION_DIM, ACTION_CHUNK_SIZE
+from nano_pi0.normalizer import Normalizer
+from nano_pi0.training.checkpoint import FORMAT_VERSION
+from nano_pi0.constants import CAMERA_OBS_KEYS
+from nano_pi0.dataset import LiberoSpatialDataset
+
+
+
+def _validate_ckpt(*, ckpt: dict[str, Any], model: NanoPi0) -> None:
+    """Reject checkpoints whose format or frozen VLM/expert layout differs."""
+    if not isinstance(ckpt, dict) or ckpt.get("format_version") != FORMAT_VERSION:
+        raise ValueError("Unsupported checkpoint format_version")
+    identity = {
+        "vlm_id": model.vlm.model_path,
+        "vlm_revision": model.vlm.revision,
+        "expert": type(model.action_expert).__name__,
+        "heads": model.action_expert.nhead,
+    }
+    if ckpt.get("model_identity") != identity:
+        raise ValueError("Incompatible checkpoint model_identity")
+
+
+def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda")) -> dict[str, Any]:
+    """Load the policy from the path."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+
+    # use the same VLM revision as the checkpoint
+    model = NanoPi0(vlm_revision=ckpt["model_identity"]["vlm_revision"])
+    _validate_ckpt(ckpt=ckpt, model=model)
+    model.action_expert.load_state_dict(ckpt["action_expert"], strict=True, assign=False)
+    model.to(device)
+    model.eval()
+
+    # load normalizer and move to device
+    normalizer = Normalizer.from_state_dict(ckpt["normalizer"]).to(device)
+    
+    return {
+        "model": model,
+        "normalizer": normalizer, 
+        "device": device
+    }
+
+def predict_action_chunk(*, 
+                        policy: dict[str, Any], 
+                        instructions: list[str],
+                        robot_states: torch.Tensor,
+                        cam_obs: tuple[torch.Tensor, ...],
+                        num_action_steps: int):
+
+    """Predict denormalized action chunk from the policy and the observations."""
+    
+    # unpack policy
+    model = policy["model"]
+    normalizer = policy["normalizer"]
+    device = policy["device"]
+
+    # move tensors to device
+    robot_states = robot_states.to(device)
+    cam_obs = tuple(obs.to(device) for obs in cam_obs)
+
+    B = robot_states.shape[0]
+
+    # normalize inputs
+    norm_robot_states = normalizer.normalize_robot_states(robot_states=robot_states).to(device)    
+    
+    # initial noisy actions
+    noisy_actions = torch.randn(B, ACTION_CHUNK_SIZE, ACTION_DIM, device=device)
+    
+    # generate False padded mask
+    is_padded = torch.zeros(B, ACTION_CHUNK_SIZE, dtype=torch.bool, device=device)
+
+    
+    with torch.inference_mode():
+        # vlm encodings
+        vlm_tokens, vlm_key_padding_mask = model.encode_observations(instructions=instructions, 
+                                                                cam_obs=cam_obs)
+        for i in range(num_action_steps):
+            tau_i = i / num_action_steps
+            step = 1.0 / num_action_steps
+            
+            tau = torch.full((B,), tau_i, dtype=torch.float32, device=device)
+            
+            # forward pass
+            # pred_velocity = model(instructions=instructions,
+            #                     is_padded=is_padded,
+            #                     robot_states=norm_robot_states,
+            #                     cam_obs=cam_obs,
+            #                     noisy_actions=noisy_actions,
+            #                     tau=tau)
+
+            # action expert forward pass
+            pred_velocity = model.action_expert(is_padded=is_padded,
+                                                vlm_tokens=vlm_tokens,
+                                                vlm_key_padding_mask=vlm_key_padding_mask,
+                                                robot_states=norm_robot_states,
+                                                noisy_actions=noisy_actions,
+                                                tau=tau)
+            
+            noisy_actions = noisy_actions + step * pred_velocity
+
+    return noisy_actions
+
+if __name__ == "__main__":
+    ckpt_path = Path("outputs/checkpoints/2026-12-24_02-43-48-533841/best.pt")    
+    policy = load_policy(ckpt_path=ckpt_path, device=torch.device("cuda"))
+
+    # # unpack policy
+    # device = policy["device"]
+    # model = policy["model"]
+    # normalizer = policy["normalizer"]
+
+    dataset = LiberoSpatialDataset()
+    dataloader = DataLoader(dataset, batch_size=10, shuffle=True)
+
+    batch_0 = next(iter(dataloader))
+
+    instructions = batch_0["instructions"]
+    robot_states = batch_0["robot_states"]
+    cam_obs  = tuple(batch_0["cameras"][obs_key] for obs_key in CAMERA_OBS_KEYS)
+    num_action_steps = 10
+
+    predictions = predict_action_chunk(policy=policy,
+                                      instructions=instructions,
+                                      robot_states=robot_states,
+                                      cam_obs=cam_obs,
+                                      num_action_steps=num_action_steps)
+    

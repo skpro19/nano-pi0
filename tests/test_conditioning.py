@@ -26,8 +26,7 @@ class Frames:
         value = torch.tensor(float(index))
         return {
             "instructions": str(index),
-            "agentview_rgb": value,
-            "eye_in_hand_rgb": value + 100,
+            "cameras": {"eye_in_hand_rgb": value + 100, "agentview_rgb": value},
             "robot_states": value,
             "actions": torch.zeros(2, 1),
             "is_padded": torch.tensor([False, index % 2 == 0]),

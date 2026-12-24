@@ -34,7 +34,7 @@ class TinyEpisodes:
             "actions": self.actions_padded[index:index + 1],
             "robot_states": self.robot_states[index],
             "is_padded": torch.zeros(1, dtype=torch.bool),
-            **{name: images[index] for name, images in self.cameras.items()},
+            "cameras": {name: images[index] for name, images in self.cameras.items()},
         }
 
 

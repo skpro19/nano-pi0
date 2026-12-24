@@ -115,8 +115,10 @@ def make_batch(*, padded_action_value=0.0):
         "instructions": ["demo_0", "demo_0"],
         "actions": actions,
         "robot_states": torch.ones(2, 9),
-        "agentview_rgb": torch.zeros(2, 1, 1, 1),
-        "eye_in_hand_rgb": torch.zeros(2, 1, 1, 1),
+        "cameras": {
+            "agentview_rgb": torch.zeros(2, 1, 1, 1),
+            "eye_in_hand_rgb": torch.zeros(2, 1, 1, 1),
+        },
         "is_padded": torch.tensor([
             [False, False, True],
             [False, True, True],

@@ -115,6 +115,7 @@ class LiberoSpatialDataset(Dataset):
                     )
 
     def __getitem__(self, idx):
+        """Pair current camera views and robot state with the upcoming action chunk."""
 
         offset = self.actions_offset[idx]
 
@@ -122,7 +123,7 @@ class LiberoSpatialDataset(Dataset):
             "instructions": self.instructions,
             "actions": self.actions_padded[idx + offset: idx + offset + self.H],
             "robot_states": self.robot_states[idx],
-            **{obs_key: frames[idx] for obs_key, frames in self.cameras.items()},
+            "cameras": {obs_key: frames[idx] for obs_key, frames in self.cameras.items()},
             "episode": self.episode[idx],
             "t": int(self.t[idx]),
             "is_padded": self.is_padded[idx + offset: idx + offset + self.H],

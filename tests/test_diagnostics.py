@@ -65,7 +65,7 @@ class DiagnosticsTests(unittest.TestCase):
         states = torch.zeros(2, 9)
         batch = {
             "actions": actions, "robot_states": states, "instructions": ["a", "b"],
-            "agentview_rgb": torch.zeros(2), "eye_in_hand_rgb": torch.zeros(2),
+            "cameras": {"agentview_rgb": torch.zeros(2), "eye_in_hand_rgb": torch.zeros(2)},
             "is_padded": torch.arange(50) >= torch.tensor([[50], [10]]),
         }
         normalizer = Mock()

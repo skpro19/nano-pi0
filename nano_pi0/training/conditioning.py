@@ -5,6 +5,7 @@ import random
 import torch
 from torch.utils.data import default_collate
 
+from nano_pi0.constants import CAMERA_OBS_KEYS
 from nano_pi0.training.diagnostics import EpochDiagnostics, diagnostic_groups
 from nano_pi0.training.metrics import EpochMSE
 
@@ -56,7 +57,7 @@ class ConditioningProbe:
         """Fetch only the donor observations, including for a short final batch."""
         indices = self.donors[self.offset:self.offset + size]
         self.offset += size
-        keys = ("agentview_rgb", "eye_in_hand_rgb", "robot_states")
+        keys = ("cameras", "robot_states")
         rows = []
         for index in indices:
             sample = self.subset[index]
@@ -82,7 +83,7 @@ class ConditioningProbe:
         _, other_states = normalizer.normalize(
             robot_states=donor["robot_states"], actions_padded=batch["actions"]
         )
-        other_views = (donor["agentview_rgb"].to(device), donor["eye_in_hand_rgb"].to(device))
+        other_views = tuple(donor["cameras"][key].to(device) for key in CAMERA_OBS_KEYS)
         shared = {"noisy_actions": noisy_actions, "tau": tau, "is_padded": is_padded}
 
         # Reuse the original VLM encoding for the state-only intervention. For camera

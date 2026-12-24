@@ -3,6 +3,8 @@
 import torch
 import torch.nn as nn
 
+from nano_pi0.constants import CAMERA_OBS_KEYS
+
 
 def flow_matching_loss(
     *,
@@ -20,7 +22,7 @@ def flow_matching_loss(
     )
     norm_actions_padded = norm_actions_padded.to(device)
     norm_robot_states = norm_robot_states.to(device)
-    cam_obs = (batch["agentview_rgb"].to(device), batch["eye_in_hand_rgb"].to(device))
+    cam_obs = tuple(batch["cameras"][key].to(device) for key in CAMERA_OBS_KEYS)
     is_padded = batch["is_padded"].to(device)
 
     # Interpolate from noise to actions at one flow time per sample.

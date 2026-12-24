@@ -1,3 +1,5 @@
+from typing import Self
+
 import torch
 from nano_pi0.constants import EPS
 
@@ -16,6 +18,13 @@ class Normalizer:
         self.robot_states_std = robot_states_std
         self.eps = eps
 
+    def to(self, device: torch.device) -> Self:
+        self.actions_mean = self.actions_mean.to(device)
+        self.actions_std = self.actions_std.to(device)
+        self.robot_states_mean = self.robot_states_mean.to(device)
+        self.robot_states_std = self.robot_states_std.to(device)
+        return self
+
     def state_dict(self):
         """Export only tensors and scalars, not the normalizer object."""
         return {
@@ -27,7 +36,7 @@ class Normalizer:
         }
 
     @classmethod
-    def from_state_dict(cls, state):
+    def from_state_dict(cls, state) -> Self:
         """Reconstruct the original transform without refitting on the dataset."""
         return cls(**state)
         
@@ -36,7 +45,7 @@ class Normalizer:
             *,
             actions_padded: torch.Tensor,
             robot_states: torch.Tensor,
-            is_padded: torch.Tensor):
+            is_padded: torch.Tensor) -> Self:
         """ derive the normalization stats """
     
         # exclude paddded sample
@@ -78,7 +87,7 @@ class Normalizer:
         norm_actions_padded = self.normalize_actions(actions_padded=actions_padded)
         norm_robot_states = self.normalize_robot_states(robot_states=robot_states)
         
-        # print(f"norm_actions_padded.shape => [{norm_actions_padded.shape}]")
+        # print(f"norm_actions_padded.shape => [{norm_actions_padded.shape}]")  
         # print(f"norm_robot_states.shape => [{norm_robot_states.shape}]")
         # print(f"--------------------------------\n")
         return norm_actions_padded, norm_robot_states

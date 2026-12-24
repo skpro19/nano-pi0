@@ -38,7 +38,13 @@ def run_training(*, config, device):
     np.random.seed(config["seed"] % (2**32))
     torch.manual_seed(config["seed"])
     train_loader, val_loader, normalizer = build_data(config, checkpoint=checkpoint)
-    revision = checkpoint["model_identity"]["vlm_revision"] if checkpoint else None
+    # Pin fresh runs to the configured snapshot and keep resumed runs on the trained one.
+    if checkpoint is not None:
+        revision = checkpoint["model_identity"]["vlm_revision"]
+        if config["vlm"]["revision"] != revision:
+            raise ValueError("vlm.revision must match the resumed checkpoint")
+    else:
+        revision = config["vlm"]["revision"]
     model = NanoPi0(vlm_revision=revision).to(device)
     optimizer = torch.optim.Adam(model.action_expert.parameters(), lr=config["learning_rate"])
     run = CheckpointRun(

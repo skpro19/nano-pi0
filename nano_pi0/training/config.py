@@ -18,12 +18,14 @@ TOP_LEVEL_KEYS = (
     "epochs",
     "learning_rate",
     "seed",
+    "vlm",
     "validation",
     "checkpoint",
     "tensorboard",
 )
 DIAGNOSTIC_KEYS = ("loss_by_tau", "loss_by_action_component", "loss_by_horizon")
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_epochs", "save_best", "resume_from")
+VLM_KEYS = ("revision",)
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_epochs")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
@@ -46,6 +48,7 @@ def load_config(*, path=CONFIG_PATH):
 
     _require_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
+        ("vlm", VLM_KEYS),
         ("validation", VALIDATION_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
@@ -87,6 +90,10 @@ def validate_config(config):
         raise ValueError("learning_rate must be a positive finite number")
     if type(config["seed"]) is not int:
         raise ValueError("seed must be an integer")
+
+    revision = config["vlm"]["revision"]
+    if not isinstance(revision, str) or not revision.strip():
+        raise ValueError("vlm.revision must be a non-empty string")
 
     validation = config["validation"]
     if not isinstance(validation["enabled"], bool):

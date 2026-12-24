@@ -72,6 +72,10 @@ class Normalizer:
         """Normalize the actions."""
         return (actions_padded - self.actions_mean) / (self.actions_std + self.eps)
 
+    def denormalize_actions(self, *, actions: torch.Tensor) -> torch.Tensor:
+        """Denormalize the actions."""
+        return actions * (self.actions_std + self.eps) + self.actions_mean
+
     def normalize(self, 
                 *, 
                 actions_padded: torch.Tensor,

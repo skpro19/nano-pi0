@@ -48,19 +48,25 @@ def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda"))
         "device": device
     }
 
-def predict_action_chunk(*, 
-                        policy: dict[str, Any], 
-                        instructions: list[str],
-                        robot_states: torch.Tensor,
-                        cam_obs: tuple[torch.Tensor, ...],
-                        num_action_steps: int):
+def predict_action_chunk(
+    *,
+    policy: dict[str, Any],
+    instructions: list[str],
+    robot_states: torch.Tensor,
+    cam_obs: tuple[torch.Tensor, ...],
+    num_action_steps: int = 10):
 
     """Predict denormalized action chunk from the policy and the observations."""
     
+    if num_action_steps <= 0:
+        raise ValueError("num_action_steps must be greater than 0")
+
     # unpack policy
     model = policy["model"]
     normalizer = policy["normalizer"]
     device = policy["device"]
+
+
 
     # move tensors to device
     robot_states = robot_states.to(device)
@@ -106,7 +112,10 @@ def predict_action_chunk(*,
             
             noisy_actions = noisy_actions + step * pred_velocity
 
-    return noisy_actions
+        # denormalize actions
+        denormalized_actions = normalizer.denormalize_actions(actions=noisy_actions)
+
+    return denormalized_actions
 
 if __name__ == "__main__":
     ckpt_path = Path("outputs/checkpoints/2026-12-24_02-43-48-533841/best.pt")    

@@ -18,6 +18,7 @@ def make_settings(**overrides):
         "epochs": 1,
         "learning_rate": 0.001,
         "seed": 42,
+        "vlm": {"revision": "snapshot"},
         "num_workers": 0,
         "persistent_workers": False,
         "shuffle": True,
@@ -76,6 +77,7 @@ class ConfigTests(unittest.TestCase):
             self.load_mapping(settings)
 
         for section, key in (
+            ("vlm", "revision"),
             ("validation", "fraction"),
             ("checkpoint", "save_dir"),
             ("tensorboard", "log_dir"),
@@ -95,7 +97,7 @@ class ConfigTests(unittest.TestCase):
             ("seed", True), ("seed", "42"),
             ("num_workers", -1), ("num_workers", 1.5), ("persistent_workers", True),
             ("shuffle", "false"), ("pin_memory", 1), ("drop_last", None),
-            ("validation", []), ("tensorboard", "disabled"),
+            ("validation", []), ("tensorboard", "disabled"), ("vlm", "snapshot"),
         ]:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.load_settings(**{key: value})
@@ -107,6 +109,11 @@ class ConfigTests(unittest.TestCase):
             checkpoint = {**make_settings()["checkpoint"], key: value}
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.load_settings(checkpoint=checkpoint)
+
+        for value in ("", None, 3):
+            vlm = {"revision": value}
+            with self.subTest(section="vlm", revision=value), self.assertRaisesRegex(ValueError, "vlm.revision"):
+                self.load_settings(vlm=vlm)
 
         base_validation = make_settings()["validation"]
         base_tensorboard = make_settings()["tensorboard"]

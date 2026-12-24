@@ -62,6 +62,7 @@ class CheckpointTests(unittest.TestCase):
         self.config = {
             "seed": 7,
             "learning_rate": 0.001,
+            "vlm": {"revision": "snapshot"},
             "batch_size": 2,
             "shuffle": True,
             "drop_last": False,
@@ -160,6 +161,8 @@ class CheckpointTests(unittest.TestCase):
         self.train(epochs=1)
         path = self.latest()
         with patch.dict(self.config, learning_rate=0.1), self.assertRaisesRegex(ValueError, "learning_rate"):
+            self.train(epochs=2, resume=path)
+        with patch.dict(self.config, vlm={"revision": "other"}), self.assertRaisesRegex(ValueError, "vlm.revision"):
             self.train(epochs=2, resume=path)
         changed = TinyEpisodes()
         changed.robot_states[0] += 1

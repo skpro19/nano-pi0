@@ -55,6 +55,14 @@ class Normalizer:
 
         return cls(actions_mean=actions_mean, actions_std=actions_std, robot_states_mean=robot_states_mean, robot_states_std=robot_states_std)
 
+    def normalize_robot_states(self, *, robot_states: torch.Tensor) -> torch.Tensor:
+        """Normalize the robot states."""
+        return (robot_states - self.robot_states_mean) / (self.robot_states_std + self.eps)
+    
+    def normalize_actions(self, *, actions_padded: torch.Tensor) -> torch.Tensor:
+        """Normalize the actions."""
+        return (actions_padded - self.actions_mean) / (self.actions_std + self.eps)
+
     def normalize(self, 
                 *, 
                 actions_padded: torch.Tensor,
@@ -67,8 +75,8 @@ class Normalizer:
         # print(f"robot_states.shape => [{robot_states.shape}]")
         # print(f"-----------\n")
         
-        norm_actions_padded = (actions_padded - self.actions_mean) / (self.actions_std + self.eps)
-        norm_robot_states = (robot_states - self.robot_states_mean) / (self.robot_states_std + self.eps)
+        norm_actions_padded = self.normalize_actions(actions_padded=actions_padded)
+        norm_robot_states = self.normalize_robot_states(robot_states=robot_states)
         
         # print(f"norm_actions_padded.shape => [{norm_actions_padded.shape}]")
         # print(f"norm_robot_states.shape => [{norm_robot_states.shape}]")

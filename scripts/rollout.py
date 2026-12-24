@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Run one closed-loop LIBERO episode with the trained Nano Pi 0 policy."""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+import h5py
+import numpy as np
+import robosuite
+from typing import Any
+import torch    
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.replay_libero_demo import (
+    DEFAULT_DEMO,
+    resolve_model_assets,
+    task_spec,
+    text,
+)
+
+
+DEFAULT_LIBERO_CHECKOUT = PROJECT_ROOT / "third_party" / "LIBERO"
+REQUIRED_CAMERA_NAMES = ("agentview", "robot0_eye_in_hand")
+
+
+@contextmanager
+def open_episode(
+    *,
+    demo_file: Path = DEFAULT_DEMO,
+    episode_name: str = "demo_0",
+    libero_checkout: Path = DEFAULT_LIBERO_CHECKOUT):
+    """Restore one recorded LIBERO state and yield the env, instruction and observation."""
+    demo_file = Path(demo_file).resolve()
+    libero_checkout = Path(libero_checkout).resolve()
+    libero_root = libero_checkout / "libero" / "libero"
+    if not (libero_root / "assets").is_dir():
+        raise ValueError(f"LIBERO assets not found in {libero_root}; see README.md for checkout instructions")
+    paths = {
+        "benchmark_root": str(libero_root),
+        "assets": str(libero_root / "assets"),
+        "bddl_files": str(libero_root / "bddl_files"),
+        "init_states": str(libero_root / "init_files"),
+        "datasets": str(demo_file.parent),
+    }
+    # LIBERO reads its config on import. Keep rollout independent of ~/.libero.
+    with TemporaryDirectory(prefix="nano-pi0-rollout-") as directory:
+        (Path(directory) / "config.yaml").write_text(json.dumps(paths), encoding="utf-8")
+        previous_config = os.environ.get("LIBERO_CONFIG_PATH")
+        os.environ["LIBERO_CONFIG_PATH"] = directory
+        sys.path.insert(0, str(libero_checkout))
+        env = None
+        try:
+            from libero.libero.envs import TASK_MAPPING
+
+            with h5py.File(demo_file, "r") as file:
+                data = file["data"]
+                problem, kwargs = task_spec(data, libero_root, render_video=True)
+                # Replay disables camera observations; rollout needs both views live.
+                kwargs.update(
+                    use_camera_obs=True,
+                    camera_names=list(REQUIRED_CAMERA_NAMES),
+                )
+                instruction = json.loads(text(data.attrs["problem_info"]))["language_instruction"]
+                episode = data[episode_name]
+                actions, states = episode["actions"], episode["states"]
+                if actions.ndim != 2 or states.ndim != 2 or not len(actions) or not len(states):
+                    raise ValueError("Expected nonempty [steps, dimensions] actions and states")
+
+                env = TASK_MAPPING[problem](**kwargs)
+                if actions.shape[1] != env.action_dim:
+                    raise ValueError(
+                        f"Action width {actions.shape[1]} != environment width {env.action_dim}"
+                    )
+                xml = resolve_model_assets(
+                    episode.attrs["model_file"],
+                    libero_root,
+                    Path(robosuite.__file__).resolve().parent,
+                )
+                env.reset()
+                env.reset_from_xml_string(xml)
+                env.sim.reset()
+                state = states[0]
+                if state.shape != env.sim.get_state().flatten().shape or not np.isfinite(state).all():
+                    raise ValueError("Recorded initial state does not match the simulator state")
+                env.sim.set_state_from_flattened(state)
+                env.sim.forward()
+                # Render the camera observables from the restored state without stepping.
+                observation = env._get_observations(force_update=True)
+                for camera_name in REQUIRED_CAMERA_NAMES:
+                    image = observation.get(f"{camera_name}_image")
+                    if image is None or image.ndim != 3 or image.shape[2] != 3:
+                        raise ValueError(f"Camera {camera_name} did not return an RGB image")
+                yield env, instruction, observation
+        finally:
+            if env is not None:
+                env.close()
+            sys.path.pop(0)
+            if previous_config is None:
+                del os.environ["LIBERO_CONFIG_PATH"]
+            else:
+                os.environ["LIBERO_CONFIG_PATH"] = previous_config
+
+
+def prepare_inputs(
+    *, 
+    obs: dict[str, Any],
+    instruction: str):
+    """Prepare the inputs for the policy."""
+    
+    robot_states_np  = np.concatenate([obs["robot0_gripper_qpos"], obs["robot0_eef_pos"], obs["robot0_eef_quat"]])
+    robot_states     = torch.from_numpy(robot_states_np).to(torch.float32)[None, :]    
+    cam_obs         = (torch.from_numpy(obs["agentview_image"])[None, :], torch.from_numpy(obs["robot0_eye_in_hand_image"])[None, :])
+
+    return ([instruction], cam_obs, robot_states)

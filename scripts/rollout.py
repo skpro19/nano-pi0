@@ -24,6 +24,8 @@ from scripts.replay_libero_demo import (
     text,
 )
 
+from nano_pi0.constants import ACTION_CHUNK_SIZE
+from nano_pi0.inference import load_policy, predict_action_chunk
 
 DEFAULT_LIBERO_CHECKOUT = PROJECT_ROOT / "third_party" / "LIBERO"
 REQUIRED_CAMERA_NAMES = ("agentview", "robot0_eye_in_hand")
@@ -118,3 +120,53 @@ def prepare_inputs(
     cam_obs         = (torch.from_numpy(obs["agentview_image"])[None, :], torch.from_numpy(obs["robot0_eye_in_hand_image"])[None, :])
 
     return ([instruction], cam_obs, robot_states)
+
+
+def run_episode(
+    *, 
+    env: Any, 
+    obs: dict[str, Any], 
+    instruction: str, 
+    policy: dict[str, Any],
+    execute_action_steps: int = 10, # receeding horizon control
+    max_env_steps: int = 100):
+    """Run receding-horizon control and return success, steps and exit reason."""
+    if execute_action_steps < 1 or execute_action_steps > ACTION_CHUNK_SIZE:
+        raise ValueError(f"execute_action_steps must be between 1 and {ACTION_CHUNK_SIZE}")
+
+    step = 0
+    while step < max_env_steps:
+        instructions, cam_obs, robot_states = prepare_inputs(obs=obs, instruction=instruction)
+        pred_actions = predict_action_chunk(
+            policy=policy,
+            instructions=instructions,
+            robot_states=robot_states,
+            cam_obs=cam_obs
+        )
+
+        if not torch.isfinite(pred_actions).all():
+            raise ValueError("Predicted actions are not valid")
+
+        # Replan from the fresh observation after executing this prefix.
+        pred_actions_np = pred_actions.detach().cpu().numpy().squeeze(0)
+
+        for k in range(execute_action_steps):
+            action = pred_actions_np[k, :]
+            if action.shape[0] != env.action_dim:
+                raise ValueError(f"Action width {action.shape[0]} != environment width {env.action_dim}")
+
+            obs, _, _, _ = env.step(action)
+            step += 1
+
+            if env._check_success():
+                return True, step, "success"
+            if step >= max_env_steps:
+                break
+
+    return False, step, "step_limit"
+
+        
+if __name__ == "__main__":
+    with open_episode() as (env, instruction, obs):
+        robot_states, cam_obs, instruction = prepare_inputs(obs=obs, instruction=instruction)
+        # print(robot_states.shape, cam_obs.shape, instruction.shape)

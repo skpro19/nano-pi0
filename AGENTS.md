@@ -44,6 +44,7 @@
       ...
   ```
 - Do not use `@dataclass` or Ruff.
+- Put command-line parsing in a dedicated `parse_args()` function instead of inline in `main()`, with an optional keyword-only `argv` parameter for testing.
 - Add a short one-line comment or docstring for every important/core function and non-obvious logic block that you add or change.
 
 ## Environment and simulator

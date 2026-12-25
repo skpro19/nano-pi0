@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run one closed-loop LIBERO episode with the trained Nano Pi 0 policy."""
 
-from contextlib import contextmanager
+import argparse
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.replay_libero_demo import (
     DEFAULT_DEMO,
+    live_viewer,
     resolve_model_assets,
     task_spec,
     text,
@@ -28,6 +30,7 @@ from nano_pi0.constants import ACTION_CHUNK_SIZE
 from nano_pi0.inference import load_policy, predict_action_chunk
 
 DEFAULT_LIBERO_CHECKOUT = PROJECT_ROOT / "third_party" / "LIBERO"
+DEFAULT_CHECKPOINT = PROJECT_ROOT / "outputs" / "checkpoints" / "2026-12-24_02-43-48-533841" / "best.pt"
 REQUIRED_CAMERA_NAMES = ("agentview", "robot0_eye_in_hand")
 
 
@@ -129,13 +132,18 @@ def run_episode(
     instruction: str, 
     policy: dict[str, Any],
     execute_action_steps: int = 10, # receeding horizon control
-    max_env_steps: int = 100):
+    max_env_steps: int = 300,
+    viewer: Any = None):
     """Run receding-horizon control and return success, steps and exit reason."""
     if execute_action_steps < 1 or execute_action_steps > ACTION_CHUNK_SIZE:
         raise ValueError(f"execute_action_steps must be between 1 and {ACTION_CHUNK_SIZE}")
 
     step = 0
     while step < max_env_steps:
+        if viewer is not None and not viewer.is_running():
+            return False, step, "viewer_closed"
+
+        # Keep policy inference outside the viewer lock so the window stays responsive.
         instructions, cam_obs, robot_states = prepare_inputs(obs=obs, instruction=instruction)
         pred_actions = predict_action_chunk(
             policy=policy,
@@ -154,19 +162,67 @@ def run_episode(
             action = pred_actions_np[k, :]
             if action.shape[0] != env.action_dim:
                 raise ValueError(f"Action width {action.shape[0]} != environment width {env.action_dim}")
+            if viewer is not None and not viewer.is_running():
+                return False, step, "viewer_closed"
 
-            obs, _, _, _ = env.step(action)
+            lock = viewer.lock() if viewer is not None else nullcontext()
+            with lock:
+                obs, _, _, _ = env.step(action)
+                success = env._check_success()
             step += 1
+            if viewer is not None:
+                viewer.sync()
 
-            if env._check_success():
+            if success:
                 return True, step, "success"
             if step >= max_env_steps:
                 break
 
     return False, step, "step_limit"
 
-        
+
+def parse_args(*, argv: list[str] | None = None):
+    """Parse command-line arguments for one rollout episode."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
+                        help="path to the trained checkpoint (defaults to the local best checkpoint)")
+    parser.add_argument("--demo-file", type=Path, default=DEFAULT_DEMO,
+                        help="original LIBERO task HDF5 file (defaults to the local smoke-test demo)")
+    parser.add_argument("--episode", default="demo_0", help="HDF5 episode name (default: demo_0)")
+    parser.add_argument("--execute-steps", type=int, default=10,
+                        help="actions to execute per predicted chunk (default: 10)")
+    parser.add_argument("--max-steps", type=int, default=300,
+                        help="maximum simulator actions before timeout (default: 300)")
+    parser.add_argument("--viewer", action="store_true", help="open a live MuJoCo window")
+    parser.add_argument("--libero-checkout", type=Path, default=DEFAULT_LIBERO_CHECKOUT)
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
+
+    if not torch.cuda.is_available():
+        raise ValueError("CUDA is not available")
+    policy = load_policy(ckpt_path=args.checkpoint, device=torch.device("cuda"))
+    with open_episode(
+        demo_file=args.demo_file,
+        episode_name=args.episode,
+        libero_checkout=args.libero_checkout,
+    ) as (env, instruction, observation):
+        viewer_context = live_viewer(env) if args.viewer else nullcontext()
+        with viewer_context as viewer:
+            success, steps, exit_reason = run_episode(
+                env=env,
+                obs=observation,
+                instruction=instruction,
+                policy=policy,
+                execute_action_steps=args.execute_steps,
+                max_env_steps=args.max_steps,
+                viewer=viewer,
+            )
+        print(f"exit reason: {exit_reason}, actions: {steps}")
+    return 0 if success else 1
+
+
 if __name__ == "__main__":
-    with open_episode() as (env, instruction, obs):
-        robot_states, cam_obs, instruction = prepare_inputs(obs=obs, instruction=instruction)
-        # print(robot_states.shape, cam_obs.shape, instruction.shape)
+    sys.exit(main())

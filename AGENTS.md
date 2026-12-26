@@ -57,7 +57,6 @@
 
 ## Design and verification
 
-- Keep the implementation plan in the local, Git-ignored `notes/` folder.
 - Implement the policy and action expert here; reuse pretrained VLM weights, not an existing π₀ policy checkpoint or LeRobot training pipeline.
 - Keep automated tests dependency-light and noninteractive. For simulator changes, verify `uv run --locked scripts/replay_libero_demo.py` succeeds. Open the viewer only when explicitly requested.
 

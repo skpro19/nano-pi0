@@ -28,3 +28,6 @@ htmlcov/
 /datasets/
 /third_party/LIBERO/
 /outputs/
+
+# Local Vast workflow state and diagnostics
+/.vast-train-local/

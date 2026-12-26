@@ -4,7 +4,7 @@ num_workers: 4
 pin_memory: false
 drop_last: false
 persistent_workers: false
-num_steps: 5000
+num_steps: 100000
 learning_rate: 0.001
 seed: 42
 
@@ -18,7 +18,7 @@ validation:
 
 rollout:
   enabled: true
-  every_n_steps: 1000
+  every_n_steps: 200
   num_episodes: 10  # Cycle through held-out states with distinct noise seeds.
   max_env_steps: 300
   execute_action_steps: 10

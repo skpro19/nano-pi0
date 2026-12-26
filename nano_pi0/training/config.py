@@ -23,11 +23,9 @@ TOP_LEVEL_KEYS = (
     "vlm",
     "validation",
     "rollout",
-    "diagnostics",
     "checkpoint",
     "tensorboard",
 )
-DIAGNOSTIC_KEYS = ("loss_by_tau", "loss_by_action_component", "loss_by_horizon")
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
 VLM_KEYS = ("revision",)
 ROLLOUT_KEYS = ("enabled", "every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps", "seed")
@@ -65,17 +63,6 @@ def load_config(*, path=CONFIG_PATH):
 
     validate_config(config)
     return config
-
-
-def _validate_conditioning(settings):
-    """Require a positive step interval for the optional validation probe."""
-    if not isinstance(settings, dict):
-        raise ValueError("diagnostics.conditioning must be a YAML mapping")
-    if not isinstance(settings.get("enabled"), bool):
-        raise ValueError("diagnostics.conditioning.enabled must be a boolean")
-    interval = settings.get("every_n_steps")
-    if type(interval) is not int or interval < 1:
-        raise ValueError("diagnostics.conditioning.every_n_steps must be a positive integer")
 
 
 def validate_config(config):
@@ -144,18 +131,6 @@ def validate_config(config):
     resume = checkpoint["resume_from"]
     if resume is not None and (not isinstance(resume, str) or not resume.strip()):
         raise ValueError("checkpoint.resume_from must be a non-empty path or null")
-
-    diagnostics = config["diagnostics"]
-    if not isinstance(diagnostics, dict):
-        raise ValueError("diagnostics must be a YAML mapping")
-    for key, enabled in diagnostics.items():
-        if key == "conditioning":
-            _validate_conditioning(enabled)
-            continue
-        if key not in DIAGNOSTIC_KEYS:
-            raise ValueError(f"Unknown diagnostics setting: {key}")
-        if not isinstance(enabled, bool):
-            raise ValueError(f"diagnostics.{key} must be a boolean")
 
     tensorboard = config["tensorboard"]
     if not isinstance(tensorboard["enabled"], bool):

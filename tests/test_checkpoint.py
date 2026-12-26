@@ -61,7 +61,6 @@ class CheckpointTests(unittest.TestCase):
         self.enterContext(patch("nano_pi0.training.data.LiberoSpatialDataset", TinyEpisodes))
         self.config = {
             "seed": 7,
-            "diagnostics": {},
             "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},

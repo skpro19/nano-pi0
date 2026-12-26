@@ -121,6 +121,6 @@ class ConditioningTests(unittest.TestCase):
         """Reject invalid probe switches and nonpositive or fractional intervals."""
         config = load_config()
         for enabled, interval in ((1, 5), (True, 0), (True, 1.5), (True, True)):
-            settings = {"enabled": enabled, "every_n_epochs": interval}
+            settings = {"enabled": enabled, "every_n_steps": interval}
             with self.assertRaisesRegex(ValueError, "conditioning"):
                 validate_config({**config, "diagnostics": {"conditioning": settings}})

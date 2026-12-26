@@ -15,7 +15,7 @@ TOP_LEVEL_KEYS = (
     "pin_memory",
     "drop_last",
     "persistent_workers",
-    "epochs",
+    "num_steps",
     "learning_rate",
     "seed",
     "vlm",
@@ -24,9 +24,9 @@ TOP_LEVEL_KEYS = (
     "tensorboard",
 )
 DIAGNOSTIC_KEYS = ("loss_by_tau", "loss_by_action_component", "loss_by_horizon")
-CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_epochs", "save_best", "resume_from")
+CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
 VLM_KEYS = ("revision",)
-VALIDATION_KEYS = ("enabled", "fraction", "every_n_epochs")
+VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
 
@@ -62,19 +62,19 @@ def load_config(*, path=CONFIG_PATH):
 
 
 def _validate_conditioning(settings):
-    """Require a positive epoch interval for the optional validation probe."""
+    """Require a positive step interval for the optional validation probe."""
     if not isinstance(settings, dict):
         raise ValueError("diagnostics.conditioning must be a YAML mapping")
     if not isinstance(settings.get("enabled"), bool):
         raise ValueError("diagnostics.conditioning.enabled must be a boolean")
-    interval = settings.get("every_n_epochs")
+    interval = settings.get("every_n_steps")
     if type(interval) is not int or interval < 1:
-        raise ValueError("diagnostics.conditioning.every_n_epochs must be a positive integer")
+        raise ValueError("diagnostics.conditioning.every_n_steps must be a positive integer")
 
 
 def validate_config(config):
     """Check all configured values independently of enabled flags."""
-    for key in ("batch_size", "epochs"):
+    for key in ("batch_size", "num_steps"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     if type(config["num_workers"]) is not int or config["num_workers"] < 0:
@@ -105,10 +105,10 @@ def validate_config(config):
         or not 0 < fraction < 1
     ):
         raise ValueError("validation.fraction must be between 0 and 1")
-    every = validation["every_n_epochs"]
+    every = validation["every_n_steps"]
     if type(every) is not int or every < 1:
         raise ValueError(
-            "validation.every_n_epochs must be a positive integer"
+            "validation.every_n_steps must be a positive integer"
         )
     if "seed" in validation:
         raise ValueError("Remove validation.seed and use the top-level seed instead")
@@ -119,9 +119,9 @@ def validate_config(config):
             raise ValueError(f"checkpoint.{key} must be a boolean")
     if not isinstance(checkpoint["save_dir"], str) or not checkpoint["save_dir"].strip():
         raise ValueError("checkpoint.save_dir must be a non-empty string")
-    interval = checkpoint["save_every_n_epochs"]
+    interval = checkpoint["save_every_n_steps"]
     if type(interval) is not int or interval < 1:
-        raise ValueError("checkpoint.save_every_n_epochs must be a positive integer")
+        raise ValueError("checkpoint.save_every_n_steps must be a positive integer")
     resume = checkpoint["resume_from"]
     if resume is not None and (not isinstance(resume, str) or not resume.strip()):
         raise ValueError("checkpoint.resume_from must be a non-empty path or null")

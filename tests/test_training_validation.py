@@ -256,7 +256,7 @@ class BuildDataTests(unittest.TestCase):
             "validation": {
                 "enabled": False,
                 "fraction": 0.1,
-                "every_n_epochs": 1,
+                "every_n_steps": 1,
             },
         }
         with patch(

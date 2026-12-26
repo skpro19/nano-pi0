@@ -70,12 +70,17 @@ class LiberoSpatialDataset(Dataset):
             self.H = H
 
             for idx, key in enumerate(data.keys()):
+                
+                # drop the first action
+                demo_action          =  torch.from_numpy(data[f"{key}/actions"][1:]).to(torch.float32)
+                
+                # drop the last robot state
+                robot_states         =  torch.from_numpy(data[f"{key}/{ROBOT_STATE_OBS_KEY}"][:-1]).to(torch.float32)
 
-                demo_action          =  torch.from_numpy(data[f"{key}/actions"][:]).to(torch.float32)
-                robot_states         =  torch.from_numpy(data[f"{key}/{ROBOT_STATE_OBS_KEY}"][:]).to(torch.float32)
+                # drop the last camera frame
                 camera_frames = {
                     obs_key: torch.from_numpy(
-                        data[f"{key}/obs/{obs_key}"][:]
+                        data[f"{key}/obs/{obs_key}"][:-1]
                     ).to(torch.uint8)
                     for obs_key in CAMERA_OBS_KEYS
                 }

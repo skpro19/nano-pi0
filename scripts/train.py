@@ -19,6 +19,7 @@ from nano_pi0.training.data import build_data
 from nano_pi0.training.diagnostics import EpochDiagnostics, diagnostic_groups
 from nano_pi0.training.engine import train_step, validate
 from nano_pi0.training.logging import log_summary, tensorboard_writer
+from nano_pi0.training.rollout import evaluate_rollouts
 from nano_pi0.training.metrics import EpochMSE
 
 
@@ -60,10 +61,11 @@ def run_training(*, config, device):
     del checkpoint  # Release the CPU copy of the restored weights and Adam buffers.
     print(f"Run {run.run_id}: starting at step {run.global_step}")
     # Skip diagnostic reductions entirely when there is no logging destination.
-    diagnostics = config.get("diagnostics", {}) if logging["enabled"] else {}
+    diagnostics = config["diagnostics"] if logging["enabled"] else {}
     groups = diagnostic_groups(diagnostics)
     probe_settings = diagnostics.get("conditioning", {})
     probe_enabled = probe_settings.get("enabled", False) and val_loader is not None
+    rollout = config["rollout"]
     report_interval = validation["every_n_steps"]
     train_metric = EpochMSE(device)
     train_diagnostics = EpochDiagnostics(groups=groups, device=device) if groups else None
@@ -139,16 +141,33 @@ def run_training(*, config, device):
                     val_diagnostics=val_diagnostics,
                     conditioning=conditioning,
                 )
+
+            # Rollout selection is independent of validation loss and periodic saves.
+            success_rate = None
+            if rollout["enabled"] and step % rollout["every_n_steps"] == 0:
+                metrics = evaluate_rollouts(
+                    model=model,
+                    normalizer=normalizer,
+                    device=device,
+                    subset=val_loader.dataset,
+                    settings=rollout,
+                )
+                success_rate = metrics["success_rate"]
+                print(f"Step {step}: rollout success {success_rate:.1%}")
                 if writer is not None:
-                    writer.flush()
+                    for name, value in metrics.items():
+                        writer.val.add_scalar(f"rollout/{name}", value, step)
+            if writer is not None and (report or success_rate is not None):
+                writer.flush()
 
             save_cadence = step % config["checkpoint"]["save_every_n_steps"] == 0
             save_final = step == config["num_steps"]
-            if report or (config["checkpoint"]["enabled"] and (save_cadence or save_final)):
+            if config["checkpoint"]["enabled"] and (report or success_rate is not None or save_cadence or save_final):
                 run.save_step(
                     step=step,
                     train_loss=train_loss if train_loss is not None else train_metric.mean(),
                     val_loss=val_loss,
+                    success_rate=success_rate,
                 )
             if report:
                 train_metric = EpochMSE(device)

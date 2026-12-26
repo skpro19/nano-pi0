@@ -29,6 +29,15 @@ def make_settings(**overrides):
             "fraction": 0.1,
             "every_n_steps": 1,
         },
+        "diagnostics": {},
+        "rollout": {
+            "enabled": False,
+            "every_n_steps": 2,
+            "num_episodes": 2,
+            "execute_action_steps": 1,
+            "max_env_steps": 10,
+            "seed": 42,
+        },
         "checkpoint": {
             "enabled": True,
             "save_dir": "outputs/checkpoints",
@@ -79,6 +88,7 @@ class ConfigTests(unittest.TestCase):
         for section, key in (
             ("vlm", "revision"),
             ("validation", "fraction"),
+            ("rollout", "seed"),
             ("checkpoint", "save_dir"),
             ("tensorboard", "log_dir"),
         ):

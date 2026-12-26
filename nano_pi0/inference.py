@@ -1,5 +1,7 @@
 """ inference script for the nano-pi0 """
 
+import argparse
+
 from nano_pi0.nano_pi0 import NanoPi0
 from pathlib import Path
 import torch
@@ -117,9 +119,16 @@ def predict_action_chunk(
 
     return denormalized_actions
 
+
+def parse_args(*, argv=None):
+    """Select a checkpoint for the inference smoke test."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    ckpt_path = Path("outputs/checkpoints/2026-12-24_02-43-48-533841/best.pt")    
-    policy = load_policy(ckpt_path=ckpt_path, device=torch.device("cuda"))
+    policy = load_policy(ckpt_path=parse_args().checkpoint, device=torch.device("cuda"))
 
     # # unpack policy
     # device = policy["device"]

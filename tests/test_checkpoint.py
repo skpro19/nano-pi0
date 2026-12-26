@@ -61,6 +61,8 @@ class CheckpointTests(unittest.TestCase):
         self.enterContext(patch("nano_pi0.training.data.LiberoSpatialDataset", TinyEpisodes))
         self.config = {
             "seed": 7,
+            "diagnostics": {},
+            "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
             "batch_size": 2,
@@ -136,7 +138,8 @@ class CheckpointTests(unittest.TestCase):
         with patch("scripts.train.validate", side_effect=[0.8, 0.4, 0.6, float("nan")]):
             self.train(num_steps=9)
         path = self.latest()
-        best = path.with_name("best.pt")
+        best = path.with_name("best_validation.pt")
+        self.assertFalse(path.with_name("best.pt").exists())
         self.assertEqual(torch.load(best, weights_only=True)["global_step"], 4)
         latest = torch.load(path, weights_only=True)
         self.assertEqual(latest["best_val_loss"], 0.4)
@@ -144,6 +147,27 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=5, resume=best)
         self.assertNotEqual(path.parent, self.latest().parent)
         self.assertEqual(torch.load(path, weights_only=True)["global_step"], 9)
+
+    def test_rollout_selection_and_resume(self):
+        """Log off-cadence rollouts and retain the first best across a resume."""
+        self.config["validation"]["every_n_steps"] = 3
+        self.config["checkpoint"]["save_every_n_steps"] = 5
+        self.config["rollout"] = {"enabled": True, "every_n_steps": 2}
+        scores = [{"success_rate": score} for score in (0.0, 0.75, 0.75, 0.5)]
+        with patch("scripts.train.evaluate_rollouts", side_effect=scores):
+            self.train(num_steps=2)
+            path = self.latest()
+            best = path.with_name("best.pt")
+            self.assertEqual(torch.load(best, weights_only=True)["success_rate"], 0.0)
+            self.train(num_steps=5, resume=path)
+            self.train(num_steps=8, resume=path)
+        self.assertEqual(torch.load(best, weights_only=True)["global_step"], 4)
+        self.assertEqual(torch.load(path, weights_only=True)["best_success_rate"], 0.75)
+        self.assertTrue(path.with_name("best_validation.pt").exists())
+        events = EventAccumulator(str(self.root / "logs" / path.parent.name / "val")).Reload()
+        curve = events.Scalars("rollout/success_rate")
+        self.assertEqual([e.step for e in curve], [2, 4, 6, 8])
+        self.assertEqual([e.value for e in curve], [0.0, 0.75, 0.75, 0.5])
 
     def test_disabled_and_unshuffled(self):
         """No saving means no files; validation and shuffle are independently optional."""
@@ -158,6 +182,14 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=10, resume=self.latest())
         self.assertFalse(self.latest().with_name("best.pt").exists())
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 10)
+
+    def test_reject_old_checkpoint(self):
+        """Never migrate or rename files from the validation-only format."""
+        self.train(num_steps=1)
+        path = self.latest()
+        torch.save({"format_version": 2}, path)
+        with self.assertRaisesRegex(ValueError, "format_version"):
+            self.train(num_steps=2, resume=path)
 
     def test_incompatible_resume(self):
         """Reject a changed optimizer configuration or dataset before any new updates."""

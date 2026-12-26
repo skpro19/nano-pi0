@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from nano_pi0.constants import ACTION_CHUNK_SIZE
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "configs" / "train.yaml"
 
@@ -20,12 +22,15 @@ TOP_LEVEL_KEYS = (
     "seed",
     "vlm",
     "validation",
+    "rollout",
+    "diagnostics",
     "checkpoint",
     "tensorboard",
 )
 DIAGNOSTIC_KEYS = ("loss_by_tau", "loss_by_action_component", "loss_by_horizon")
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
 VLM_KEYS = ("revision",)
+ROLLOUT_KEYS = ("enabled", "every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps", "seed")
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
@@ -50,6 +55,7 @@ def load_config(*, path=CONFIG_PATH):
     for section, keys in (
         ("vlm", VLM_KEYS),
         ("validation", VALIDATION_KEYS),
+        ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
     ):
@@ -113,6 +119,19 @@ def validate_config(config):
     if "seed" in validation:
         raise ValueError("Remove validation.seed and use the top-level seed instead")
 
+    rollout = config["rollout"]
+    if not isinstance(rollout["enabled"], bool):
+        raise ValueError("rollout.enabled must be a boolean")
+    if rollout["enabled"] and not validation["enabled"]:
+        raise ValueError("rollout requires validation.enabled for held-out episodes")
+    for key in ("every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps"):
+        if type(rollout[key]) is not int or rollout[key] < 1:
+            raise ValueError(f"rollout.{key} must be a positive integer")
+    if rollout["execute_action_steps"] > ACTION_CHUNK_SIZE:
+        raise ValueError("rollout.execute_action_steps exceeds the action chunk size")
+    if type(rollout["seed"]) is not int:
+        raise ValueError("rollout.seed must be an integer")
+
     checkpoint = config["checkpoint"]
     for key in ("enabled", "save_best"):
         if not isinstance(checkpoint[key], bool):
@@ -126,8 +145,7 @@ def validate_config(config):
     if resume is not None and (not isinstance(resume, str) or not resume.strip()):
         raise ValueError("checkpoint.resume_from must be a non-empty path or null")
 
-    # Older configs can omit the optional diagnostics section entirely.
-    diagnostics = config.get("diagnostics", {})
+    diagnostics = config["diagnostics"]
     if not isinstance(diagnostics, dict):
         raise ValueError("diagnostics must be a YAML mapping")
     for key, enabled in diagnostics.items():

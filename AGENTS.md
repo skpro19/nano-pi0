@@ -3,6 +3,7 @@
 ## Working scope
 
 - Do not implement anything unless explicitly asked by the user.
+- Do not update `README.md` unless explicitly asked by the user.
 
 ## Readability and Python style
 
@@ -56,7 +57,7 @@
 
 ## Design and verification
 
-- Keep the implementation plan in the local, Git-ignored `notes/` folder and setup instructions in `README.md`.
+- Keep the implementation plan in the local, Git-ignored `notes/` folder.
 - Implement the policy and action expert here; reuse pretrained VLM weights, not an existing π₀ policy checkpoint or LeRobot training pipeline.
 - Keep automated tests dependency-light and noninteractive. For simulator changes, verify `uv run --locked scripts/replay_libero_demo.py` succeeds. Open the viewer only when explicitly requested.
 

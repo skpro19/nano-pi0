@@ -13,10 +13,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from nano_pi0.nano_pi0 import NanoPi0
 from nano_pi0.training.checkpoint import CheckpointRun, load_checkpoint
-from nano_pi0.training.conditioning import ConditioningProbe
 from nano_pi0.training.config import CONFIG_PATH, load_config
 from nano_pi0.training.data import build_data
-from nano_pi0.training.diagnostics import EpochDiagnostics, diagnostic_groups
 from nano_pi0.training.engine import train_step, validate
 from nano_pi0.training.logging import log_summary, tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts
@@ -60,15 +58,9 @@ def run_training(*, config, device):
     )
     del checkpoint  # Release the CPU copy of the restored weights and Adam buffers.
     print(f"Run {run.run_id}: starting at step {run.global_step}")
-    # Skip diagnostic reductions entirely when there is no logging destination.
-    diagnostics = config["diagnostics"] if logging["enabled"] else {}
-    groups = diagnostic_groups(diagnostics)
-    probe_settings = diagnostics.get("conditioning", {})
-    probe_enabled = probe_settings.get("enabled", False) and val_loader is not None
     rollout = config["rollout"]
     report_interval = validation["every_n_steps"]
     train_metric = EpochMSE(device)
-    train_diagnostics = EpochDiagnostics(groups=groups, device=device) if groups else None
     iterator = None
     # Recreate the interrupted pass and fast-forward past already-completed batches.
     if run.batches_in_epoch:
@@ -80,7 +72,6 @@ def run_training(*, config, device):
         settings=logging,
         has_validation=val_loader is not None,
         run_id=run.run_id,
-        conditioning_enabled=probe_enabled,
     ) as writer:
         while run.global_step < config["num_steps"]:
             if iterator is None:
@@ -101,7 +92,6 @@ def run_training(*, config, device):
                 global_step=run.global_step,
                 writer=writer,
                 log_interval=logging["log_every_n_steps"],
-                diagnostics=train_diagnostics,
             )
             run.record_batch()
             train_metric.update(loss=loss, elements=elements)
@@ -110,36 +100,22 @@ def run_training(*, config, device):
             report = step % report_interval == 0 or step == config["num_steps"]
             train_loss = None
             val_loss = None
-            val_diagnostics = None
-            conditioning = None
             if report:
                 train_loss = train_metric.mean()
                 # Only report validation results computed during this interval.
                 if val_loader is not None and step % validation["every_n_steps"] == 0:
-                    # Run interventions only on steps scheduled for both diagnostics and validation.
-                    if probe_enabled and step % probe_settings["every_n_steps"] == 0:
-                        conditioning = ConditioningProbe(
-                            subset=val_loader.dataset, seed=config["seed"], device=device
-                        )
-                    if groups:
-                        val_diagnostics = EpochDiagnostics(groups=groups, device=device)
                     val_loss = validate(
                         model=model,
                         normalizer=normalizer,
                         dataloader=val_loader,
                         device=device,
                         seed=config["seed"],
-                        diagnostics=val_diagnostics,
-                        conditioning=conditioning,
                     )
                 log_summary(
                     writer=writer,
                     step=step,
                     train_loss=train_loss,
                     val_loss=val_loss,
-                    train_diagnostics=train_diagnostics,
-                    val_diagnostics=val_diagnostics,
-                    conditioning=conditioning,
                 )
 
             # Rollout selection is independent of validation loss and periodic saves.
@@ -171,7 +147,6 @@ def run_training(*, config, device):
                 )
             if report:
                 train_metric = EpochMSE(device)
-                train_diagnostics = EpochDiagnostics(groups=groups, device=device) if groups else None
 
 
 if __name__ == "__main__":

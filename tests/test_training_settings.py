@@ -29,7 +29,6 @@ def make_settings(**overrides):
             "fraction": 0.1,
             "every_n_steps": 1,
         },
-        "diagnostics": {},
         "rollout": {
             "enabled": False,
             "every_n_steps": 2,

@@ -12,9 +12,7 @@ def flow_matching_loss(
     normalizer,
     batch,
     device,
-    noise_generator=None,
-    diagnostics=None,
-    conditioning=None):
+    noise_generator=None):
     """Compute masked flow-matching velocity loss for one batch."""
     norm_actions_padded, norm_robot_states = normalizer.normalize(
         robot_states=batch["robot_states"],
@@ -48,17 +46,7 @@ def flow_matching_loss(
         "noisy_actions": noisy_actions,
         "tau": tau,
     }
-    # The probe reuses this batch's noise and returns the unmodified baseline.
-    if conditioning is not None and conditioning.donors:
-        velocity = conditioning.predict(
-            model=model,
-            normalizer=normalizer,
-            batch=batch,
-            target=norm_actions_padded - noise,
-            **inputs,
-        )
-    else:
-        velocity = model(instructions=batch["instructions"], **inputs)
+    velocity = model(instructions=batch["instructions"], **inputs)
     # True means padding for attention; invert it to select real targets.
     valid_mask = ~is_padded
     prediction = velocity[valid_mask]
@@ -66,9 +54,4 @@ def flow_matching_loss(
     if target.numel() == 0:
         raise ValueError("Batch contains no valid action targets")
     loss = nn.functional.mse_loss(prediction, target)
-    if diagnostics is not None:
-        # Preserve the batch and horizon axes without changing the backward pass.
-        with torch.no_grad():
-            squared_errors = (velocity - (norm_actions_padded - noise)).square()
-            diagnostics.update(squared_errors=squared_errors, tau=tau, is_padded=is_padded)
     return loss, target.numel()

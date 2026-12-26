@@ -13,7 +13,11 @@ with ad hoc Vast/AWS commands. The agent owns invocation and reporting only.
 User arguments: `$ARGUMENTS`.
 
 Require an explicit YAML config path (for example `configs/train.yaml`). Without
-one, ask for the path; do not pick a default config. Accept only optional
+one, invoke the `questionnaire` harness tool with a single question to select
+the config: list the available YAML configs (for example from `configs/*.yaml`)
+as options, let the user enter a custom path, and use their selection; do not
+pick a default config. If the tool is unavailable (for example noninteractive
+mode), ask for the path in plain text instead. Accept only optional
 `--plan`, `--branch <name>`, and `--expected-commit <sha>`. This workflow starts
 fresh runs only; there is no resume or sweep mode. Quote paths when constructing
 commands.

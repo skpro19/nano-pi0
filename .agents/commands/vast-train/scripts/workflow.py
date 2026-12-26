@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Launch one fresh nano-pi0 training run on Vast.ai with durable local logs.
+
+--plan validates and snapshots the config without any Vast/AWS operations.
+Exit 0 means planned or handed off, 1 blocked, 2 invalid input, 130 interrupted.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import uuid
+
+import yaml
+
+from workflow_common import (
+    BUCKET, CHECKPOINT_BASE, DEFAULT_BRANCH, REPO, RUNS_BASE, Blocked, Journal,
+    atomic_write, atomic_write_bytes, digest, git_preflight, lock, now, validate_branch, write_json,
+)
+from provision import cleanup_unlaunched, local_preflight, provision
+from setup_run import handoff, launch, setup
+
+sys.path.insert(0, str(REPO))
+from nano_pi0.training.config import load_config
+
+ROOT = REPO / ".vast-train-local/runs"
+
+
+def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="training YAML config path")
+    parser.add_argument("--branch", help=f"Git branch (default: {DEFAULT_BRANCH})")
+    parser.add_argument("--expected-commit", help="optional caller-pinned full Git SHA")
+    parser.add_argument("--plan", action="store_true",
+                        help="validate and snapshot the config without Vast/AWS operations")
+    args = parser.parse_args(argv)
+    if args.expected_commit and not re.fullmatch(r"[0-9a-f]{40,64}", args.expected_commit):
+        parser.error("--expected-commit must be a full hexadecimal Git SHA")
+    if args.branch is not None:
+        try:
+            validate_branch(args.branch)
+        except Blocked as error:
+            parser.error(str(error))
+    return args
+
+
+def new_directory(*, source: Path, root: Path | None = None) -> Path:
+    root = ROOT if root is None else root
+    stem = re.sub(r"[^a-zA-Z0-9._-]", "-", source.stem)[:80] or "experiment"
+    identity = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = root / stem / identity
+    directory.mkdir(parents=True, mode=0o700)
+    return directory
+
+
+def validate_training_config(*, config_path: Path) -> dict:
+    try:
+        config = load_config(path=config_path)
+    except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
+        raise Blocked(f"Invalid training config: {error}") from error
+    # Remote snapshot verification compares the directory to this literal SHA.
+    if not re.fullmatch(r"[0-9a-f]{40}", config["vlm"]["revision"]):
+        raise Blocked("vlm.revision must be a full lowercase 40-character commit SHA")
+    if not config["checkpoint"]["enabled"]:
+        raise Blocked("Vast runs require checkpoint.enabled: true")
+    if not config["tensorboard"]["enabled"]:
+        raise Blocked("Vast runs require tensorboard.enabled: true")
+    if config["checkpoint"]["resume_from"] is not None:
+        raise Blocked("Fresh Vast runs require checkpoint.resume_from: null")
+    for label, value in (
+        ("checkpoint.save_dir", config["checkpoint"]["save_dir"]),
+        ("tensorboard.log_dir", config["tensorboard"]["log_dir"]),
+    ):
+        # tmux treats a trailing semicolon as a command separator even with argv.
+        if value.endswith(";") or any(char in value for char in "\x00\r\n"):
+            raise Blocked(f"{label} contains an unsafe path character")
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] == ".vast-train":
+            raise Blocked(f"{label} must be a safe project-relative path")
+    return config
+
+
+def create_iteration(*, directory: Path, source: Path, journal: Journal,
+                     expected_commit: str | None, branch: str) -> tuple[dict, dict]:
+    commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
+    snapshot = directory / "inputs" / f"000-{source.name}"
+    atomic_write_bytes(path=snapshot, content=source.read_bytes())
+    config = validate_training_config(config_path=snapshot)
+    manifest = {
+        "version": 1,
+        "id": directory.name,
+        "source": str(source),
+        "created_at": now(),
+        "git_commit": commit,
+        "git_branch": branch,
+        "config": str(snapshot.relative_to(directory)),
+        "config_sha256": digest(snapshot),
+        "run_timestamp_suffix": "i" + directory.name.rsplit("-", 1)[1],
+    }
+    write_json(path=directory / "manifest.json", value=manifest)
+    state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
+    journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
+                  config_steps=config["num_steps"])
+    return manifest, state
+
+
+def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
+    dashboard = state.get("lease", {}).get("TB_PORT")
+    rows = [
+        f"Iteration: {directory.name}",
+        f"Directory: {directory}",
+        f"Config: {manifest['source']}",
+        f"Branch: {manifest['git_branch']}",
+        f"Commit: {manifest['git_commit']}",
+        f"Status: {state.get('driver_status', state.get('status'))}",
+    ]
+    if state.get("instance_id") is not None:
+        rows.append(f"Instance: {state['instance_id']}")
+    if state.get("failure_cleanup"):
+        rows.append(f"Failure cleanup: {state['failure_cleanup']}")
+    if state.get("run"):
+        run = state["run"]
+        rows.append(f"Offer price: ${run.get('offer', {}).get('dph_total', 'unknown')}/h; "
+                    f"actual: ${run.get('actual_price', 'unknown')}/h")
+    if dashboard is not None:
+        rows.append(f"TensorBoard: http://localhost:{dashboard}/")
+    run_name = state.get("remote_run_name")
+    if run_name:
+        rows.append(f"Run: {run_name}")
+        rows.append(f"S3 checkpoints: s3://{BUCKET}/{CHECKPOINT_BASE}/{run_name}/")
+        rows.append(f"S3 runs: s3://{BUCKET}/{RUNS_BASE}/{run_name}/")
+    report = state.get("report", {})
+    if report:
+        rows.append(f"Outcome: {report.get('outcome')} evidence={report.get('evidence')} "
+                    f"cleanup={report.get('final_cleanup_status')}")
+    rows.append(f"Logs: {directory / 'driver.log'}; {directory / 'events.jsonl'}")
+    atomic_write(path=directory / "summary.txt", text="\n".join(rows) + "\n")
+
+
+def save_state(*, directory: Path, manifest: dict, state: dict, journal: Journal) -> None:
+    write_json(path=directory / "state.json", value=state)
+    journal.event(kind="state_saved", status=state.get("status"),
+                  instance_id=state.get("instance_id"))
+    write_summary(directory=directory, manifest=manifest, state=state)
+
+
+def main(*, argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    args = parse_args(argv=argv)
+    source = args.config.expanduser().resolve()
+    if not source.is_file():
+        print(f"Input does not exist: {source}", file=sys.stderr)
+        return 2
+    branch = args.branch or DEFAULT_BRANCH
+    directory = None
+    manifest = None
+    state = None
+    journal = None
+
+    def interrupted(signum: int, frame) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        directory = new_directory(source=source)
+        journal = Journal(directory=directory)
+        with lock(directory / "driver.lock"):
+            try:
+                journal.progress(text=f"Iteration: {directory.name}\nLogs: {directory}")
+                journal.set_stage(text="Git preflight and immutable config snapshot")
+                manifest, state = create_iteration(directory=directory, source=source, journal=journal,
+                                                   expected_commit=args.expected_commit, branch=branch)
+                save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                journal.event(kind="driver_started", pid=os.getpid(), plan=args.plan)
+                if args.plan:
+                    state["driver_status"] = "planned"
+                    save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                    print(Path(directory / "summary.txt").read_text(), flush=True)
+                    return 0
+                journal.set_stage(text="Local preflight and S3 bucket")
+                local_preflight(journal)
+                state["status"] = "provisioning"
+                state["driver_status"] = "running"
+                save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                journal.set_stage(text="Provisioning and hardware/network checks")
+                provision(journal=journal, state=state, directory=directory / "combos/0000",
+                          commit=manifest["git_commit"], save=lambda: save_state(
+                              directory=directory, manifest=manifest, state=state, journal=journal),
+                          branch=manifest["git_branch"])
+                config_path = directory / manifest["config"]
+                journal.set_stage(text="Remote setup, dataset, and VLM verification")
+                setup(journal=journal, state=state, config_path=config_path,
+                      commit=manifest["git_commit"], branch=manifest["git_branch"],
+                      save=lambda: save_state(directory=directory, manifest=manifest, state=state,
+                                              journal=journal))
+                journal.set_stage(text="Launching training, backup, and watcher")
+                launch(journal=journal, state=state, save=lambda: save_state(
+                    directory=directory, manifest=manifest, state=state, journal=journal))
+                journal.set_stage(text="Waiting for handoff")
+                code = handoff(journal=journal, state=state, save=lambda: save_state(
+                    directory=directory, manifest=manifest, state=state, journal=journal))
+                if code == 0:
+                    code = handoff(journal=journal, state=state, wait_seconds=0, save=lambda: save_state(
+                        directory=directory, manifest=manifest, state=state, journal=journal))
+                if code != 0:
+                    raise Blocked("Handoff was not confirmed; watcher owns cleanup and report")
+                state["status"] = "handed_off"
+                state["driver_status"] = "handed_off"
+                save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                journal.event(kind="driver_finished", status="handed_off")
+                print(Path(directory / "summary.txt").read_text(), flush=True)
+                return 0
+            except (Exception, KeyboardInterrupt) as error:
+                # Interruptions and unexpected setup errors also leave a billable rental.
+                was_interrupted = isinstance(error, KeyboardInterrupt)
+                cleanup_note = ""
+                if state is not None and not state.get("training_launch_requested"):
+                    try:
+                        state["failure_cleanup"] = cleanup_unlaunched(
+                            journal=journal, state=state,
+                            save=lambda: save_state(directory=directory, manifest=manifest,
+                                                    state=state, journal=journal))
+                    except (Blocked, OSError) as cleanup_error:
+                        cleanup_note = f" Provisional cleanup blocked: {cleanup_error}"
+                        journal.event(kind="failure_cleanup_blocked", reason=str(cleanup_error))
+                journal.event(kind="driver_interrupted" if was_interrupted else "driver_blocked", reason=str(error),
+                              failure_cleanup=state.get("failure_cleanup") if state else None)
+                if state is not None:
+                    state["driver_status"] = "interrupted" if was_interrupted else "blocked"
+                    save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                    print(Path(directory / "summary.txt").read_text(), flush=True)
+                if was_interrupted:
+                    print(f"Driver interrupted; inspect cleanup status in {directory}.{cleanup_note}", file=sys.stderr)
+                    return 130
+                if not isinstance(error, (Blocked, ValueError, KeyError, TypeError, IndexError, OSError)):
+                    raise
+                print(f"Blocked: {error}\nLogs: {directory}\n"
+                      "No automatic retry was attempted; inspect diagnostics and any running instance manually."
+                      + cleanup_note, file=sys.stderr)
+                return 1
+    except (Blocked, OSError) as error:
+        print(f"Blocked: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

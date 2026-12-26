@@ -2,12 +2,10 @@
 """Replay one LIBERO demo headlessly or in a live MuJoCo window."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -17,94 +15,14 @@ import h5py
 import numpy as np
 import robosuite
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DEMO = (
-    PROJECT_ROOT / "datasets" / "libero_spatial"
-    / "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate_demo.hdf5"
-)
+sys.path.insert(0, str(PROJECT_ROOT))
 
-
-def text(value):
-    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
-
-
-def task_spec(data, libero_root, render_video=False):
-    metadata = json.loads(text(data.attrs["env_args"]))
-    recorded_path = text(data.attrs.get("bddl_file_name", metadata.get("bddl_file", "")))
-    parts = recorded_path.replace("\\", "/").split("/")
-    if "bddl_files" not in parts:
-        raise ValueError("Demo metadata does not locate a task under bddl_files")
-    base = (libero_root / "bddl_files").resolve()
-    bddl = base.joinpath(*parts[parts.index("bddl_files") + 1:]).resolve()
-    if not bddl.is_relative_to(base) or not bddl.is_file():
-        raise ValueError(f"Task BDDL not found: {bddl}")
-    kwargs = dict(metadata["env_kwargs"])
-    kwargs.update(bddl_file_name=str(bddl), has_renderer=False,
-                  has_offscreen_renderer=render_video, use_camera_obs=False,
-                  ignore_done=True, hard_reset=False)
-    return metadata["problem_name"], kwargs
-
-
-def resolve_model_assets(xml, libero_root, robosuite_root):
-    """Replace recorder-specific mesh and texture paths with local ones."""
-    model = ET.fromstring(text(xml))
-    for element in model.iter():
-        filename = element.get("file")
-        if not filename:
-            continue
-        parts = filename.replace("\\", "/").split("/")
-        if "robosuite" in parts:
-            boundary = len(parts) - 1 - parts[::-1].index("robosuite")
-            asset = robosuite_root.joinpath(*parts[boundary + 1:])
-        elif "assets" in parts:
-            asset = libero_root.joinpath(*parts[parts.index("assets"):])
-        else:
-            asset = Path(filename)
-        if not asset.is_file():
-            raise ValueError(f"Model asset not found: {filename} (resolved to {asset})")
-        element.set("file", str(asset.resolve()))
-    return ET.tostring(model, encoding="unicode")
-
-
-@contextmanager
-def record_video(path, env):
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise ValueError("ffmpeg is required for --video")
-    width, height = 640, 480
-    path.parent.mkdir(parents=True, exist_ok=True)
-    command = [ffmpeg, "-loglevel", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
-               "-video_size", f"{width}x{height}", "-framerate", str(env.control_freq), "-i", "pipe:0",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
-    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-        def capture():
-            rgb = env.sim.render(width, height, camera_name="agentview")
-            encoder.stdin.write(rgb[::-1].tobytes())
-
-        yield capture
-    if encoder.returncode:
-        raise RuntimeError(f"ffmpeg exited with status {encoder.returncode}")
-    print(f"Video saved to {path}")
-
-
-@contextmanager
-def live_viewer(env):
-    import mujoco
-    import mujoco.viewer
-
-    model, data = env.sim.model._model, env.sim.data._data
-    with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
-        with viewer.lock():
-            viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
-            viewer.cam.fixedcamid = env.sim.model.camera_name2id("agentview")
-            viewer.opt.geomgroup[0] = 0  # Hide collision geometry, as in the agent-view video.
-            viewer.opt.geomgroup[1] = 1
-        viewer.sync()
-        yield viewer
+from nano_pi0.libero_demo import DEFAULT_DEMO, live_viewer, record_video, resolve_model_assets, task_spec
 
 
 def replay(demo_file, episode_name, checkout, video=None, show_viewer=False):
+    """Restore the demo state and replay the recorded actions in order."""
     libero_root = checkout / "libero" / "libero"
     if not (libero_root / "assets").is_dir():
         raise ValueError(f"LIBERO assets not found in {libero_root}; see README.md for checkout instructions")

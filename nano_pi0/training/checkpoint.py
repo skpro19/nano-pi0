@@ -12,7 +12,7 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT
 from nano_pi0.training.data import episode_split, loader_generators
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 
 def _capture_generators(generators):
@@ -123,6 +123,7 @@ class CheckpointRun:
         self._resume_rng = None
         self._resume_loader_states = None
         self.best_val_loss = math.inf
+        self.best_success_rate = None
         if not self.settings["enabled"] and checkpoint is None:
             return
 
@@ -146,7 +147,8 @@ class CheckpointRun:
         self.batches_in_epoch = state["batches_in_epoch"]
         self.epoch_start_generators = state["epoch_start_generators"]
         self.best_val_loss = state["best_val_loss"]
-        if Path(self.settings["resume_from"]).name != "best.pt":
+        self.best_success_rate = state["best_success_rate"]
+        if Path(self.settings["resume_from"]).name not in ("best.pt", "best_validation.pt"):
             self.run_id = state["run_id"]
         self._resume_rng = state["rng_state"]
         self._resume_loader_states = state["rng_state"]["loaders"]
@@ -177,14 +179,21 @@ class CheckpointRun:
         self._resume_rng = None
         self._resume_loader_states = None
 
-    def save_step(self, *, step, train_loss, val_loss):
+    def save_step(self, *, step, train_loss, val_loss, success_rate):
         """Track every finite improvement independently from periodic recovery saves."""
         if not self.settings["enabled"]:
             return
         improved = val_loss is not None and math.isfinite(val_loss) and val_loss < self.best_val_loss
         if improved:
             self.best_val_loss = val_loss
-        save_best = improved and self.settings["save_best"]
+        rollout_improved = (
+            success_rate is not None
+            and 0 <= success_rate <= 1
+            and (self.best_success_rate is None or success_rate > self.best_success_rate)
+        )
+        if rollout_improved:
+            self.best_success_rate = success_rate
+        save_best = (improved or rollout_improved) and self.settings["save_best"]
         save_latest = step % self.settings["save_every_n_steps"] == 0 or step == self.config["num_steps"]
         if not (save_latest or save_best):
             return
@@ -198,6 +207,8 @@ class CheckpointRun:
             "train_loss": train_loss,
             "val_loss": val_loss,
             "best_val_loss": self.best_val_loss,
+            "success_rate": success_rate,
+            "best_success_rate": self.best_success_rate,
             "config": self.config,
             "episode_split": self.split,
             "model_identity": self.identity,
@@ -208,7 +219,9 @@ class CheckpointRun:
             "rng_state": _capture_rng(self.generators),
         }
         directory = PROJECT_ROOT / self.settings["save_dir"] / self.run_id
-        if save_best:
+        if save_best and improved:
+            _atomic_save(state=state, path=directory / "best_validation.pt")
+        if save_best and rollout_improved:
             _atomic_save(state=state, path=directory / "best.pt")
         if save_latest:
             _atomic_save(state=state, path=directory / "latest.pt")

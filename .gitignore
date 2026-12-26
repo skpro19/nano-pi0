@@ -19,6 +19,7 @@ htmlcov/
 
 # Local planning documents
 /GOALS.md
+/README.md
 
 # Local notebooks, notes, docs, datasets, simulator checkout, and generated runs
 /notebooks/

@@ -65,6 +65,58 @@ def log_step(*, writer, step, loss, grad_norm):
     writer.train.add_scalar("train/grad_norm", grad_norm, step)
 
 
+def _log_summary(
+    *,
+    writer,
+    index,
+    scalar,
+    train_loss,
+    val_loss,
+    train_diagnostics=None,
+    val_diagnostics=None,
+    conditioning=None):
+    """Write interval means at one optimizer step without filling skipped checks."""
+    if writer is None:
+        return
+    for stream, loss, diagnostics in (
+        (writer.train, train_loss, train_diagnostics),
+        (writer.val, val_loss, val_diagnostics),
+    ):
+        if loss is None:
+            continue
+        stream.add_scalar(scalar, loss, index)
+        if diagnostics is not None:
+            for group, means in diagnostics.compute().items():
+                for label, value in means.items():
+                    stream.add_scalar(f"{group}/{label}", value, index)
+
+    if conditioning is not None:
+        for tag, value in conditioning.compute().items():
+            writer.val.add_scalar(tag, value, index)
+
+
+def log_summary(
+    *,
+    writer,
+    step,
+    train_loss,
+    val_loss,
+    train_diagnostics=None,
+    val_diagnostics=None,
+    conditioning=None):
+    """Report step-indexed interval means and optional validation diagnostics."""
+    _log_summary(
+        writer=writer,
+        index=step,
+        scalar="step/loss",
+        train_loss=train_loss,
+        val_loss=val_loss,
+        train_diagnostics=train_diagnostics,
+        val_diagnostics=val_diagnostics,
+        conditioning=conditioning,
+    )
+
+
 def log_epoch(
     *,
     writer,
@@ -74,21 +126,14 @@ def log_epoch(
     train_diagnostics=None,
     val_diagnostics=None,
     conditioning=None):
-    """Report epoch means without filling in skipped validation epochs."""
-    if writer is None:
-        return
-    for stream, loss, diagnostics in (
-        (writer.train, train_loss, train_diagnostics),
-        (writer.val, val_loss, val_diagnostics),
-    ):
-        if loss is None:
-            continue
-        stream.add_scalar("epoch/loss", loss, epoch)
-        if diagnostics is not None:
-            for group, means in diagnostics.compute().items():
-                for label, value in means.items():
-                    stream.add_scalar(f"{group}/{label}", value, epoch)
-
-    if conditioning is not None:
-        for tag, value in conditioning.compute().items():
-            writer.val.add_scalar(tag, value, epoch)
+    """Keep the legacy epoch-indexed scalar API available for older callers."""
+    _log_summary(
+        writer=writer,
+        index=epoch,
+        scalar="epoch/loss",
+        train_loss=train_loss,
+        val_loss=val_loss,
+        train_diagnostics=train_diagnostics,
+        val_diagnostics=val_diagnostics,
+        conditioning=conditioning,
+    )

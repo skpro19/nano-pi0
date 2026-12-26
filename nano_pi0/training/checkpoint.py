@@ -1,4 +1,4 @@
-"""Save and resume epoch-boundary training state without copying frozen VLM weights."""
+"""Save and resume step-boundary training state without copying frozen VLM weights."""
 
 from datetime import datetime
 import math
@@ -12,7 +12,12 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT
 from nano_pi0.training.data import episode_split, loader_generators
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+
+
+def _capture_generators(generators):
+    """Snapshot every loader generator so an epoch's batches can be replayed."""
+    return {name: gen.get_state() for name, gen in generators.items()}
 
 
 def _capture_rng(generators):
@@ -23,7 +28,7 @@ def _capture_rng(generators):
         "numpy": (algorithm, torch.from_numpy(keys), position, has_gauss, cached),
         "cpu": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else [],
-        "loaders": {name: gen.get_state() for name, gen in generators.items()},
+        "loaders": _capture_generators(generators),
     }
 
 
@@ -66,10 +71,10 @@ def load_checkpoint(config):
     run_id = state["run_id"]
     if not run_id or Path(run_id).name != run_id or run_id == "..":
         raise ValueError("Invalid checkpoint run_id")
-    if config["epochs"] <= state["epoch"]:
-        raise ValueError("epochs must exceed the checkpoint's completed epoch")
+    if config["num_steps"] <= state["global_step"]:
+        raise ValueError("num_steps must exceed the checkpoint's completed step")
 
-    # Logging, save cadence and the total epoch target may change independently.
+    # Logging, save cadence and the total step target may change independently.
     original = state["config"]
     for key in ("batch_size", "shuffle", "drop_last", "learning_rate", "seed"):
         if original[key] != config[key]:
@@ -104,15 +109,19 @@ class CheckpointRun:
         train_loader,
         val_loader,
         checkpoint):
-        """Initialize a fresh run or resume a completed epoch before iteration."""
+        """Initialize a fresh run or resume a completed step before iteration."""
         self.config = config
         self.settings = config["checkpoint"]
         self.model = model
         self.optimizer = optimizer
         self.normalizer = normalizer
         self.run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
-        self.start_epoch = 1
         self.global_step = 0
+        self.batches_in_epoch = 0
+        self.epoch_start_generators = None
+        self.generators = None
+        self._resume_rng = None
+        self._resume_loader_states = None
         self.best_val_loss = math.inf
         if not self.settings["enabled"] and checkpoint is None:
             return
@@ -133,14 +142,42 @@ class CheckpointRun:
             raise ValueError("Incompatible optimizer type")
         self.model.action_expert.load_state_dict(state["action_expert"], strict=True)
         self.optimizer.load_state_dict(state["optimizer"])
-        self.start_epoch = state["epoch"] + 1
         self.global_step = state["global_step"]
+        self.batches_in_epoch = state["batches_in_epoch"]
+        self.epoch_start_generators = state["epoch_start_generators"]
         self.best_val_loss = state["best_val_loss"]
         if Path(self.settings["resume_from"]).name != "best.pt":
             self.run_id = state["run_id"]
-        _restore_rng(state=state["rng_state"], generators=self.generators)
+        self._resume_rng = state["rng_state"]
+        self._resume_loader_states = state["rng_state"]["loaders"]
+        # Start the resumed pass from its pre-iterator state, then replay batches.
+        _restore_rng(
+            state={**state["rng_state"], "loaders": state["epoch_start_generators"]},
+            generators=self.generators,
+        )
 
-    def save_epoch(self, *, epoch, train_loss, val_loss):
+    def begin_epoch(self):
+        """Reset pass progress and snapshot generators before creating its iterator."""
+        self.batches_in_epoch = 0
+        if self.generators is not None:
+            self.epoch_start_generators = _capture_generators(self.generators)
+
+    def record_batch(self):
+        """Track how many batches of the current pass have been consumed."""
+        self.batches_in_epoch += 1
+
+    def finish_replay(self):
+        """Restore saved stochastic state after skipping already-completed batches."""
+        if self._resume_rng is None:
+            return
+        _restore_rng(
+            state={**self._resume_rng, "loaders": self._resume_loader_states},
+            generators=self.generators,
+        )
+        self._resume_rng = None
+        self._resume_loader_states = None
+
+    def save_step(self, *, step, train_loss, val_loss):
         """Track every finite improvement independently from periodic recovery saves."""
         if not self.settings["enabled"]:
             return
@@ -148,15 +185,16 @@ class CheckpointRun:
         if improved:
             self.best_val_loss = val_loss
         save_best = improved and self.settings["save_best"]
-        save_latest = epoch % self.settings["save_every_n_epochs"] == 0 or epoch == self.config["epochs"]
+        save_latest = step % self.settings["save_every_n_steps"] == 0 or step == self.config["num_steps"]
         if not (save_latest or save_best):
             return
 
         state = {
             "format_version": FORMAT_VERSION,
             "run_id": self.run_id,
-            "epoch": epoch,
-            "global_step": self.global_step,
+            "global_step": step,
+            "batches_in_epoch": self.batches_in_epoch,
+            "epoch_start_generators": self.epoch_start_generators,
             "train_loss": train_loss,
             "val_loss": val_loss,
             "best_val_loss": self.best_val_loss,

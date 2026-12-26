@@ -15,7 +15,7 @@ def make_settings(**overrides):
     """Return a complete YAML-ready config for tests."""
     settings = {
         "batch_size": 2,
-        "epochs": 1,
+        "num_steps": 1,
         "learning_rate": 0.001,
         "seed": 42,
         "vlm": {"revision": "snapshot"},
@@ -27,12 +27,12 @@ def make_settings(**overrides):
         "validation": {
             "enabled": True,
             "fraction": 0.1,
-            "every_n_epochs": 1,
+            "every_n_steps": 1,
         },
         "checkpoint": {
             "enabled": True,
             "save_dir": "outputs/checkpoints",
-            "save_every_n_epochs": 1,
+            "save_every_n_steps": 1,
             "save_best": True,
             "resume_from": None,
         },
@@ -91,7 +91,7 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_settings_fail_before_training(self):
         """Reject invalid numeric ranges, worker combinations and ambiguous flags."""
         for key, value in [
-            ("batch_size", True), ("batch_size", 0), ("epochs", -1),
+            ("batch_size", True), ("batch_size", 0), ("num_steps", -1),
             ("learning_rate", 0), ("learning_rate", float("nan")),
             ("learning_rate", float("inf")), ("learning_rate", False),
             ("seed", True), ("seed", "42"),
@@ -103,8 +103,8 @@ class ConfigTests(unittest.TestCase):
                 self.load_settings(**{key: value})
 
         for key, value in [
-            ("enabled", 1), ("save_best", None), ("save_every_n_epochs", 0),
-            ("save_every_n_epochs", True), ("save_dir", ""), ("resume_from", 3),
+            ("enabled", 1), ("save_best", None), ("save_every_n_steps", 0),
+            ("save_every_n_steps", True), ("save_dir", ""), ("resume_from", 3),
         ]:
             checkpoint = {**make_settings()["checkpoint"], key: value}
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
@@ -120,7 +120,7 @@ class ConfigTests(unittest.TestCase):
         for key, value in [
             ("enabled", "false"), ("fraction", 0), ("fraction", 1),
             ("fraction", True), ("fraction", float("nan")),
-            ("every_n_epochs", 0), ("seed", 42),
+            ("every_n_steps", 0), ("seed", 42),
         ]:
             validation = {**base_validation, key: value}
             with self.subTest(section="validation", key=key, value=value):

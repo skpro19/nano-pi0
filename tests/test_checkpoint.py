@@ -69,7 +69,7 @@ class CheckpointTests(unittest.TestCase):
             "num_workers": 0,
             "persistent_workers": False,
             "pin_memory": False,
-            "validation": {"enabled": True, "fraction": 0.33, "every_n_epochs": 1},
+            "validation": {"enabled": True, "fraction": 0.33, "every_n_steps": 1},
             "tensorboard": {
                 "enabled": True,
                 "log_dir": str(self.root / "logs"),
@@ -78,15 +78,15 @@ class CheckpointTests(unittest.TestCase):
             "checkpoint": {
                 "enabled": True,
                 "save_dir": str(self.root / "checkpoints"),
-                "save_every_n_epochs": 1,
+                "save_every_n_steps": 1,
                 "save_best": True,
                 "resume_from": None,
             },
         }
 
-    def train(self, *, epochs, resume=None):
+    def train(self, *, num_steps, resume=None):
         """Run through the same orchestration used by the CLI."""
-        self.config["epochs"] = epochs
+        self.config["num_steps"] = num_steps
         self.config["checkpoint"]["resume_from"] = str(resume) if resume else None
         run_training(config=self.config, device=torch.device("cpu"))
 
@@ -96,15 +96,15 @@ class CheckpointTests(unittest.TestCase):
 
     def test_uninterrupted_matches_resumed(self):
         """Resume without refitting; match weights, Adam, metrics and future randomness."""
-        self.train(epochs=3)
+        self.train(num_steps=8)
         reference = torch.load(self.latest(), weights_only=True)
-        self.train(epochs=2)
+        self.train(num_steps=5)
         path = self.latest()
         with patch("nano_pi0.training.data.fit_normalizer", side_effect=AssertionError):
-            self.train(epochs=3, resume=path)
+            self.train(num_steps=8, resume=path)
         result = torch.load(path, weights_only=True)
-        self.assertEqual(result["global_step"], 9)
-        self.assertEqual(result["epoch"], 3)
+        self.assertEqual(result["global_step"], 8)
+        self.assertEqual(result["batches_in_epoch"], 2)
         self.assertEqual(set(result["action_expert"]), {"1.weight", "1.bias"})
         self.assertNotIn("vlm", result)
         # The RNG payload mixes tensors with Python tuples, strings and None.
@@ -117,58 +117,61 @@ class CheckpointTests(unittest.TestCase):
         for key in ("cpu", "cuda", "loaders"):
             torch.testing.assert_close(actual_rng[key], expected_rng[key], rtol=0, atol=0)
         torch.testing.assert_close(actual_rng["numpy"][1:], expected_rng["numpy"][1:], rtol=0, atol=0)
+        torch.testing.assert_close(
+            result["epoch_start_generators"], reference["epoch_start_generators"], rtol=0, atol=0
+        )
         for key in ("train_loss", "val_loss", "best_val_loss", "episode_split"):
             self.assertEqual(result[key], reference[key])
         run = self.root / "logs" / path.parent.name
         events = EventAccumulator(str(run / "train")).Reload()
         val = EventAccumulator(str(run / "val")).Reload()
-        self.assertEqual([e.step for e in val.Scalars("epoch/loss")], [1, 2, 3])
-        self.assertEqual([e.step for e in events.Scalars("train/loss")], list(range(1, 10)))
-        self.assertEqual([e.step for e in events.Scalars("epoch/loss")], [1, 2, 3])
+        self.assertEqual([e.step for e in val.Scalars("step/loss")], list(range(1, 9)))
+        self.assertEqual([e.step for e in events.Scalars("train/loss")], list(range(1, 9)))
+        self.assertEqual([e.step for e in events.Scalars("step/loss")], list(range(1, 9)))
 
     def test_validation_and_save_cadences_are_independent(self):
         """Skip missing, worse and nonfinite results and branch from a historical best."""
-        self.config["validation"]["every_n_epochs"] = 2
-        self.config["checkpoint"]["save_every_n_epochs"] = 3
+        self.config["validation"]["every_n_steps"] = 2
+        self.config["checkpoint"]["save_every_n_steps"] = 3
         with patch("scripts.train.validate", side_effect=[0.8, 0.4, 0.6, float("nan")]):
-            self.train(epochs=9)
+            self.train(num_steps=9)
         path = self.latest()
         best = path.with_name("best.pt")
-        self.assertEqual(torch.load(best, weights_only=True)["epoch"], 4)
+        self.assertEqual(torch.load(best, weights_only=True)["global_step"], 4)
         latest = torch.load(path, weights_only=True)
         self.assertEqual(latest["best_val_loss"], 0.4)
         self.assertIsNone(latest["val_loss"])
-        self.train(epochs=5, resume=best)
+        self.train(num_steps=5, resume=best)
         self.assertNotEqual(path.parent, self.latest().parent)
-        self.assertEqual(torch.load(path, weights_only=True)["epoch"], 9)
+        self.assertEqual(torch.load(path, weights_only=True)["global_step"], 9)
 
     def test_disabled_and_unshuffled(self):
         """No saving means no files; validation and shuffle are independently optional."""
         self.config["tensorboard"]["enabled"] = False
         self.config["checkpoint"]["enabled"] = False
-        self.train(epochs=1)
+        self.train(num_steps=1)
         self.assertEqual(list(self.root.iterdir()), [])
         self.config["checkpoint"]["enabled"] = True
         self.config["validation"]["enabled"] = False
         self.config["shuffle"] = False
-        self.train(epochs=1)
-        self.train(epochs=2, resume=self.latest())
+        self.train(num_steps=5)
+        self.train(num_steps=10, resume=self.latest())
         self.assertFalse(self.latest().with_name("best.pt").exists())
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 10)
 
     def test_incompatible_resume(self):
         """Reject a changed optimizer configuration or dataset before any new updates."""
-        self.train(epochs=1)
+        self.train(num_steps=1)
         path = self.latest()
         with patch.dict(self.config, learning_rate=0.1), self.assertRaisesRegex(ValueError, "learning_rate"):
-            self.train(epochs=2, resume=path)
+            self.train(num_steps=2, resume=path)
         with patch.dict(self.config, vlm={"revision": "other"}), self.assertRaisesRegex(ValueError, "vlm.revision"):
-            self.train(epochs=2, resume=path)
+            self.train(num_steps=2, resume=path)
         changed = TinyEpisodes()
         changed.robot_states[0] += 1
         with patch("nano_pi0.training.data.LiberoSpatialDataset", return_value=changed):
             with self.assertRaisesRegex(ValueError, "dataset"):
-                self.train(epochs=2, resume=path)
+                self.train(num_steps=2, resume=path)
 
     def test_failed_write_preserves_old_file(self):
         """A serialization failure cannot replace the previous recovery point."""

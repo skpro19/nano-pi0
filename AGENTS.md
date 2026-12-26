@@ -5,6 +5,12 @@
 - Do not implement anything unless explicitly asked by the user.
 - Do not update `README.md` unless explicitly asked by the user.
 
+## Subagents
+
+- Proactively delegate work when a subagent can save time or provide an independent check. Handle small, straightforward tasks directly.
+- Use `scout` to explore unfamiliar code, `planner` to break down complex changes, `worker` or `worker-ds-flash` for well-defined implementation and testing tasks, and `reviewer` for an independent review of significant changes.
+- Run independent tasks in parallel. Give each subagent the relevant context, a clear goal, and a non-overlapping edit scope. Review and verify the combined result before reporting back.
+
 ## Readability and Python style
 
 - Prioritize readable code over brevity. Keep modules small and cohesive; put standalone utilities in `scripts/` and tests in `tests/`.

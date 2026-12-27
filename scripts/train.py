@@ -45,7 +45,7 @@ def run_training(*, config, device):
             raise ValueError("vlm.revision must match the resumed checkpoint")
     else:
         revision = config["vlm"]["revision"]
-    model = NanoPi0(vlm_revision=revision).to(device)
+    model = NanoPi0(vlm_revision=revision, **config["model"]).to(device)
     optimizer = torch.optim.Adam(model.action_expert.parameters(), lr=config["learning_rate"])
     run = CheckpointRun(
         config=config,

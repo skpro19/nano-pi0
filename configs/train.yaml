@@ -8,6 +8,13 @@ num_steps: 100000
 learning_rate: 0.001
 seed: 42
 
+model:
+  action_chunk_size: 50
+  action_expert:
+    d_model: 128
+    nhead: 4
+    num_layers: 10
+
 vlm:
   revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
 

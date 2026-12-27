@@ -23,6 +23,9 @@ class SmolVLM2Wrapper(nn.Module):
             _attn_implementation="flash_attention_2"
         )
 
+        # The multimodal backbone returns tokens at the text decoder's width.
+        self.d_vlm = self.model.config.text_config.hidden_size
+
         # freeze weights
         self.requires_grad_(False)
         

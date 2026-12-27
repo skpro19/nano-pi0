@@ -16,10 +16,10 @@ from scripts.train import run_training
 class TinyEpisodes:
     """Expose enough observations to exercise real splitting, batching and normalization."""
 
-    def __init__(self):
+    def __init__(self, *, H=1):
         self.episode = [f"demo_{i // 3}" for i in range(9)]
         self.instructions = "test"
-        self.H = 1
+        self.H = H
         self.actions_padded = torch.arange(18).float().reshape(9, 2)
         self.actions_offset = torch.zeros(9, dtype=torch.long)
         self.robot_states = self.actions_padded + 1
@@ -41,13 +41,14 @@ class TinyEpisodes:
 class TinyPolicy(nn.Module):
     """Dropout and shuffled samples make RNG drift observable in the resulting weights."""
 
-    def __init__(self, *, vlm_revision=None):
+    def __init__(self, *, action_chunk_size, action_expert, vlm_revision=None):
         super().__init__()
         self.vlm = nn.Linear(2, 2).requires_grad_(False)
         self.vlm.model_path = "test"
         self.vlm.revision = vlm_revision or "snapshot"
         self.action_expert = nn.Sequential(nn.Dropout(0.2), nn.Linear(2, 2))
-        self.action_expert.nhead = 1
+        self.action_chunk_size = action_chunk_size
+        self.action_expert.nhead = action_expert["nhead"]
 
     def forward(self, *, noisy_actions, **kwargs):
         return self.action_expert(noisy_actions)
@@ -61,6 +62,10 @@ class CheckpointTests(unittest.TestCase):
         self.enterContext(patch("nano_pi0.training.data.LiberoSpatialDataset", TinyEpisodes))
         self.config = {
             "seed": 7,
+            "model": {
+                "action_chunk_size": 1,
+                "action_expert": {"d_model": 2, "nhead": 1, "num_layers": 1},
+            },
             "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
@@ -94,6 +99,14 @@ class CheckpointTests(unittest.TestCase):
     def latest(self):
         """Find the newest independent run in this test's temporary directory."""
         return max((self.root / "checkpoints").glob("*/latest.pt"))
+
+    def test_changed_horizon_rejected_on_resume(self):
+        """A changed horizon is incompatible even when weight shapes still match."""
+        self.config["tensorboard"]["enabled"] = False
+        self.train(num_steps=1)
+        self.config["model"]["action_chunk_size"] = 2
+        with self.assertRaisesRegex(ValueError, "checkpoint setting: model"):
+            self.train(num_steps=2, resume=self.latest())
 
     def test_uninterrupted_matches_resumed(self):
         """Resume without refitting; match weights, Adam, metrics and future randomness."""

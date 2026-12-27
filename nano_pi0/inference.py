@@ -8,10 +8,9 @@ import torch
 from typing import Any
 from torch.utils.data import DataLoader
 
-from nano_pi0.action_expert import ACTION_DIM, ACTION_CHUNK_SIZE
 from nano_pi0.normalizer import Normalizer
-from nano_pi0.training.checkpoint import FORMAT_VERSION
-from nano_pi0.constants import CAMERA_OBS_KEYS
+from nano_pi0.training.checkpoint import FORMAT_VERSION, checkpoint_model_config
+from nano_pi0.constants import ACTION_DIM, CAMERA_OBS_KEYS
 from nano_pi0.dataset import LiberoSpatialDataset
 
 
@@ -34,8 +33,11 @@ def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda"))
     """Load the policy from the path."""
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
 
-    # use the same VLM revision as the checkpoint
-    model = NanoPi0(vlm_revision=ckpt["model_identity"]["vlm_revision"])
+    # Restore the trained architecture independently of the current training YAML.
+    model = NanoPi0(
+        vlm_revision=ckpt["model_identity"]["vlm_revision"],
+        **checkpoint_model_config(ckpt),
+    )
     _validate_ckpt(ckpt=ckpt, model=model)
     model.action_expert.load_state_dict(ckpt["action_expert"], strict=True, assign=False)
     model.to(device)
@@ -80,10 +82,10 @@ def predict_action_chunk(
     norm_robot_states = normalizer.normalize_robot_states(robot_states=robot_states).to(device)    
     
     # initial noisy actions
-    noisy_actions = torch.randn(B, ACTION_CHUNK_SIZE, ACTION_DIM, device=device)
+    noisy_actions = torch.randn(B, model.action_chunk_size, ACTION_DIM, device=device)
     
     # generate False padded mask
-    is_padded = torch.zeros(B, ACTION_CHUNK_SIZE, dtype=torch.bool, device=device)
+    is_padded = torch.zeros(B, model.action_chunk_size, dtype=torch.bool, device=device)
 
     
     with torch.inference_mode():
@@ -135,7 +137,7 @@ if __name__ == "__main__":
     # model = policy["model"]
     # normalizer = policy["normalizer"]
 
-    dataset = LiberoSpatialDataset()
+    dataset = LiberoSpatialDataset(H=policy["model"].action_chunk_size)
     dataloader = DataLoader(dataset, batch_size=10, shuffle=True)
 
     batch_0 = next(iter(dataloader))

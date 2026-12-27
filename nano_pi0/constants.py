@@ -13,19 +13,9 @@ ROBOT_STATE_DIM: int = 9
 # | 6   | Gripper command (-1 open, +1 close) |
 ACTION_DIM: int = 7
 
-
-
-ACTION_CHUNK_SIZE: int = 50
-
 # LIBERO HDF5 observation keys
 CAMERA_OBS_KEYS: tuple[str, str] = ("agentview_rgb", "eye_in_hand_rgb")
 ROBOT_STATE_OBS_KEY: str = "robot_states"
-
-# action expert params
-DECODER_NHEAD: int = 4
-DECODER_LAYERS: int = 10
-D_MODEL: int = 128
-D_VLM: int = 960
 
 # constants
 EPS: float = 1e-8 # for numerical stability

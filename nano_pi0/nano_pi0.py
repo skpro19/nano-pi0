@@ -9,12 +9,18 @@ from nano_pi0.action_expert import ActionExpert
 
 class NanoPi0(nn.Module):
 
-    def __init__(self, *, vlm_revision: str | None = None):
-        """Reuse the checkpoint's frozen VLM snapshot when resuming."""
+    def __init__(
+        self,
+        *,
+        action_chunk_size: int,
+        action_expert: dict[str, int],
+        vlm_revision: str | None = None):
+        """Build the configured action expert against the selected frozen VLM snapshot."""
         super().__init__()
 
+        self.action_chunk_size = action_chunk_size
         self.vlm = SmolVLM2Wrapper(revision=vlm_revision)
-        self.action_expert = ActionExpert()
+        self.action_expert = ActionExpert(d_vlm=self.vlm.d_vlm, **action_expert)
 
     def encode_observations(self, *, instructions, cam_obs):
         """Prepare frozen visual context and its padding mask for the action expert."""

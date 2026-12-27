@@ -6,7 +6,6 @@ import torch
 from torch.utils.data import Dataset
 
 from nano_pi0.constants import (
-    ACTION_CHUNK_SIZE,
     ACTION_DIM,
     CAMERA_OBS_KEYS,
     ROBOT_STATE_DIM,
@@ -22,10 +21,8 @@ DEFAULT_HDF5 = (
 
 class LiberoSpatialDataset(Dataset):
 
-    def __init__(self,
-                hdf5_file=DEFAULT_HDF5,
-                H=ACTION_CHUNK_SIZE):
-
+    def __init__(self, *, H: int, hdf5_file=DEFAULT_HDF5):
+        """Load episodes with H-step action chunks padded at episode boundaries."""
         with h5py.File(hdf5_file, mode="r") as file:
             data = file["data"]
 
@@ -94,7 +91,8 @@ class LiberoSpatialDataset(Dataset):
 
                 # update padding
                 padding =  torch.full((demo_action_padded.shape[0],), False, dtype=torch.bool)
-                padding[1-H:] = True
+                # Start after the last real action, including when H=1 adds no padding.
+                padding[demo_action.shape[0]:] = True
                 self.is_padded = torch.concat([self.is_padded, padding], dim=0)
 
                 self.cum_size.append((prev_sz_actions, new_sz_actions))

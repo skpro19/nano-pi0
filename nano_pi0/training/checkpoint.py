@@ -60,6 +60,16 @@ def _atomic_save(*, state, path: Path):
         temporary.unlink(missing_ok=True)
 
 
+def checkpoint_model_config(state):
+    """Recover the fixed architecture for format-3 checkpoints predating model settings."""
+    if "model" in state["config"]:
+        return state["config"]["model"]
+    return {
+        "action_chunk_size": 50,
+        "action_expert": {"d_model": 128, "nhead": 4, "num_layers": 10},
+    }
+
+
 def load_checkpoint(config):
     """Check training invariants before allocating the model or loading episodes."""
     source = config["checkpoint"]["resume_from"]
@@ -76,6 +86,8 @@ def load_checkpoint(config):
 
     # Logging, save cadence and the total step target may change independently.
     original = state["config"]
+    if checkpoint_model_config(state) != config["model"]:
+        raise ValueError("Incompatible checkpoint setting: model")
     for key in ("batch_size", "shuffle", "drop_last", "learning_rate", "seed"):
         if original[key] != config[key]:
             raise ValueError(f"Incompatible checkpoint setting: {key}")

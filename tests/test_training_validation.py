@@ -47,7 +47,8 @@ class FakeStatsDataset:
 class FakeTrainingDataset:
     """Provide two mini episodes with padding rows for build_data() tests."""
 
-    def __init__(self):
+    def __init__(self, *, H=3):
+        self.H = H
         self.episode = [
             "demo_0", "demo_0", "demo_0",
             "demo_1", "demo_1", "demo_1",
@@ -196,6 +197,7 @@ class BuildDataTests(unittest.TestCase):
     def test_validation_loader_preserves_training_rng(self):
         """Validation iteration must not change the next training shuffle."""
         config = {
+            "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": True,
             "num_workers": 0,
@@ -223,6 +225,7 @@ class BuildDataTests(unittest.TestCase):
     def test_training_shuffle_is_seeded_and_repeatable(self):
         """Persistent workers must not change the shuffle across epochs."""
         config = {
+            "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": True,
             "num_workers": 0,
@@ -246,6 +249,7 @@ class BuildDataTests(unittest.TestCase):
         """Check the no-validation path keeps every frame and all loaders."""
         dataset = FakeTrainingDataset()
         config = {
+            "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": False,
             "num_workers": 0,

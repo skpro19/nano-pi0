@@ -12,17 +12,26 @@ from nano_pi0.training.config import dataset_paths
 
 
 def split_episodes(*, dataset, fraction: float, seed: int):
-    """Split complete demonstrations into seeded train and validation subsets."""
-    episodes = list(dict.fromkeys(dataset.episode_key))
-    if len(episodes) < 2:
-        raise ValueError("Validation requires at least two episodes")
+    """Split each task's complete demonstrations into seeded train and validation subsets."""
+    # Group task-qualified episode keys in first-seen order before splitting.
+    episodes_by_task = {}
+    for task, episode in dict.fromkeys(dataset.episode_key):
+        episodes_by_task.setdefault(task, []).append((task, episode))
 
-    validation_count = max(1, int(round(len(episodes) * fraction)))
-    if validation_count >= len(episodes):
-        raise ValueError("validation.fraction must leave at least one training episode")
+    validation_episodes = set()
+    for task, episodes in episodes_by_task.items():
+        if len(episodes) < 2:
+            raise ValueError(f"Validation requires at least two episodes for task {task}")
 
-    rng = random.Random(seed)
-    validation_episodes = set(rng.sample(episodes, validation_count))
+        validation_count = max(1, int(round(len(episodes) * fraction)))
+        if validation_count >= len(episodes):
+            raise ValueError(
+                f"validation.fraction must leave at least one training episode for task {task}"
+            )
+
+        # Seed each task from its own name so other tasks cannot shift this split.
+        rng = random.Random(f"{seed}:{task}")
+        validation_episodes.update(rng.sample(episodes, validation_count))
     return _partition(dataset=dataset, validation_episodes=validation_episodes)
 
 

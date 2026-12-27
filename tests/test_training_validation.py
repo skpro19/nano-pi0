@@ -160,6 +160,70 @@ class SplitEpisodesTests(unittest.TestCase):
         for idx in train_a.indices:
             self.assertNotIn(dataset.episode_key[idx], validation_episodes)
 
+    def test_every_task_keeps_train_and_validation_demos(self):
+        """Uneven task sizes must not leave a task entirely in one subset."""
+        dataset = FakeEpisodeDataset()
+        dataset.episode_key = (
+            [("pick", f"demo_{i // 2}") for i in range(16)]
+            + [("place", f"demo_{i // 2}") for i in range(4)]
+        )
+        dataset.episode = [episode for _, episode in dataset.episode_key]
+
+        train_a, val_a = split_episodes(dataset=dataset, fraction=0.1, seed=7)
+        train_b, val_b = split_episodes(dataset=dataset, fraction=0.1, seed=7)
+        self.assertEqual(train_a.indices, train_b.indices)
+        self.assertEqual(val_a.indices, val_b.indices)
+
+        def keys(subset):
+            return {dataset.episode_key[idx] for idx in subset.indices}
+
+        self.assertEqual(keys(train_a) & keys(val_a), set())
+        self.assertEqual(keys(train_a) | keys(val_a), set(dataset.episode_key))
+        for task, expected_validation in (("pick", 1), ("place", 1)):
+            train_demos = [key for key in keys(train_a) if key[0] == task]
+            validation_demos = [key for key in keys(val_a) if key[0] == task]
+            self.assertTrue(train_demos)
+            self.assertEqual(len(validation_demos), expected_validation)
+
+    def test_adding_a_task_does_not_reseed_existing_split(self):
+        """Each task draws from a seed stream keyed by its own name."""
+        base = FakeEpisodeDataset()
+        base.episode_key = [("pick", f"demo_{i // 2}") for i in range(16)]
+        base.episode = [episode for _, episode in base.episode_key]
+        _, val_base = split_episodes(dataset=base, fraction=0.25, seed=7)
+
+        combined = FakeEpisodeDataset()
+        combined.episode_key = (
+            base.episode_key
+            + [("place", f"demo_{i // 2}") for i in range(8)]
+        )
+        combined.episode = [episode for _, episode in combined.episode_key]
+        _, val_combined = split_episodes(dataset=combined, fraction=0.25, seed=7)
+
+        pick_base = {base.episode_key[i] for i in val_base.indices}
+        pick_combined = {
+            combined.episode_key[i]
+            for i in val_combined.indices
+            if combined.episode_key[i][0] == "pick"
+        }
+        self.assertEqual(pick_base, pick_combined)
+
+    def test_task_with_too_few_demos_is_rejected(self):
+        """A task with one demo or no training demo left cannot be split."""
+        dataset = FakeEpisodeDataset()
+        dataset.episode_key = (
+            [("pick", f"demo_{i // 2}") for i in range(16)]
+            + [("place", "demo_0"), ("place", "demo_0")]
+        )
+        dataset.episode = [episode for _, episode in dataset.episode_key]
+        with self.assertRaisesRegex(ValueError, "place"):
+            split_episodes(dataset=dataset, fraction=0.1, seed=7)
+
+        dataset.episode_key = [("pick", f"demo_{i // 2}") for i in range(16)]
+        dataset.episode = [episode for _, episode in dataset.episode_key]
+        with self.assertRaisesRegex(ValueError, "training episode"):
+            split_episodes(dataset=dataset, fraction=0.95, seed=7)
+
 
 class FitNormalizerTests(unittest.TestCase):
     def test_statistics_use_only_selected_samples_and_real_actions(self):

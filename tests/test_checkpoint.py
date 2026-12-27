@@ -226,6 +226,25 @@ class CheckpointTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, key):
                 self.train(num_steps=2, resume=path)
 
+    def test_inference_restores_saved_normalizer(self):
+        """Inference reuses the checkpoint statistics without refitting on data."""
+        # TensorBoard is unrelated to normalization and only slows this test down.
+        self.config["tensorboard"]["enabled"] = False
+        self.train(num_steps=1)
+        path = self.latest()
+        saved = torch.load(path, weights_only=True)["normalizer"]
+        with (
+            patch("nano_pi0.inference.NanoPi0", TinyPolicy),
+            patch("nano_pi0.training.data.fit_normalizer", side_effect=AssertionError),
+        ):
+            policy = load_policy(ckpt_path=path, device=torch.device("cpu"))
+        for key, value in saved.items():
+            loaded = getattr(policy["normalizer"], key)
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(loaded, value, rtol=0, atol=0)
+            else:
+                self.assertEqual(loaded, value)
+
     def test_incompatible_resume(self):
         """Reject a changed optimizer configuration or dataset before any new updates."""
         self.train(num_steps=1)

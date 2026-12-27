@@ -12,9 +12,16 @@ from torch.utils.data import DataLoader
 
 from nano_pi0.constants import CAMERA_OBS_KEYS, ROBOT_STATE_OBS_KEY
 from nano_pi0.dataset import LiberoSpatialDataset
+from nano_pi0.training.data import fit_normalizer
 
 
-def write_task_file(*, path: Path, instruction: str, episode_lengths: list[int]):
+def write_task_file(
+    *,
+    path: Path,
+    instruction: str,
+    episode_lengths: list[int],
+    action_offset: float = 0.0,
+    state_offset: float = 0.0):
     """Create a small LIBERO-shaped HDF5 file with one instruction for the whole task."""
     with h5py.File(path, "w") as file:
         data = file.create_group("data")
@@ -22,8 +29,14 @@ def write_task_file(*, path: Path, instruction: str, episode_lengths: list[int])
         for index, length in enumerate(episode_lengths):
             demo = data.create_group(f"demo_{index}")
             # One extra record: actions drop the first step and observations drop the last.
-            demo["actions"] = np.arange((length + 1) * 7, dtype=np.float32).reshape(length + 1, 7)
-            demo[ROBOT_STATE_OBS_KEY] = np.zeros((length + 1, 9), dtype=np.float32)
+            demo["actions"] = (
+                np.arange((length + 1) * 7, dtype=np.float32).reshape(length + 1, 7)
+                + action_offset
+            )
+            demo[ROBOT_STATE_OBS_KEY] = (
+                np.arange((length + 1) * 9, dtype=np.float32).reshape(length + 1, 9)
+                + state_offset
+            )
             obs = demo.create_group("obs")
             for obs_key in CAMERA_OBS_KEYS:
                 obs[obs_key] = np.zeros((length + 1, 4, 4, 3), dtype=np.uint8)
@@ -119,6 +132,85 @@ class MultiTaskDatasetTests(unittest.TestCase):
             LiberoSpatialDataset(H=0, task_files=self.task_files)
         with self.assertRaisesRegex(ValueError, "task name"):
             LiberoSpatialDataset(H=self.H, task_files={" ": self.task_files["first"]})
+
+
+class MultiTaskNormalizerTests(unittest.TestCase):
+    def setUp(self):
+        """Build two tasks with distinct action and state ranges."""
+        directory = self.enterContext(TemporaryDirectory())
+        root = Path(directory)
+        self.dataset = LiberoSpatialDataset(
+            H=2,
+            task_files={
+                "first": write_task_file(
+                    path=root / "first_demo.hdf5",
+                    instruction="pick up the bowl",
+                    episode_lengths=[3, 4],
+                ),
+                "second": write_task_file(
+                    path=root / "second_demo.hdf5",
+                    instruction="place the bowl on the plate",
+                    episode_lengths=[2, 3],
+                    action_offset=1000.0,
+                    state_offset=500.0,
+                ),
+            },
+        )
+
+    def test_shared_stats_count_each_training_frame_once(self):
+        """Both tasks contribute their real actions and states, never padding rows."""
+        indices = list(range(len(self.dataset)))
+        normalizer = fit_normalizer(dataset=self.dataset, sample_indices=indices)
+
+        # Ground-truth per-frame actions and states pooled across both tasks.
+        actions = torch.stack([self.dataset.actions[idx] for idx in indices])
+        robot_states = self.dataset.robot_states[indices]
+        self.assertTrue(any(self.dataset.task[idx] == "second" for idx in indices))
+        torch.testing.assert_close(normalizer.actions_mean, actions.mean(dim=0))
+        torch.testing.assert_close(normalizer.actions_std, actions.std(dim=0))
+        torch.testing.assert_close(normalizer.robot_states_mean, robot_states.mean(dim=0))
+        torch.testing.assert_close(normalizer.robot_states_std, robot_states.std(dim=0))
+
+        # Padding rows are all zero; the fitted mean must reflect the shifted second task.
+        self.assertGreater(normalizer.actions_mean[0].item(), 0.0)
+
+    def test_changing_held_out_frames_leaves_stats_unchanged(self):
+        """Held-out frames and their padding rows never enter the statistics."""
+        train_indices = [
+            idx for idx in range(len(self.dataset))
+            if self.dataset.episode_key[idx] == ("first", "demo_0")
+        ]
+        validation_indices = [
+            idx for idx in range(len(self.dataset)) if idx not in set(train_indices)
+        ]
+        before = fit_normalizer(dataset=self.dataset, sample_indices=train_indices)
+
+        for idx in validation_indices:
+            action_idx = idx + int(self.dataset.actions_offset[idx])
+            self.dataset.actions_padded[action_idx] += 1000.0
+            self.dataset.robot_states[idx] += 1000.0
+        after = fit_normalizer(dataset=self.dataset, sample_indices=train_indices)
+
+        for key in ("actions_mean", "actions_std", "robot_states_mean", "robot_states_std"):
+            torch.testing.assert_close(getattr(before, key), getattr(after, key), rtol=0, atol=0)
+
+    def test_stats_are_pooled_not_per_task(self):
+        """Two tasks share one normalizer whose mean sits between the task means."""
+        task_means = {}
+        for task in ("first", "second"):
+            indices = [
+                idx for idx in range(len(self.dataset))
+                if self.dataset.task[idx] == task
+            ]
+            task_means[task] = fit_normalizer(
+                dataset=self.dataset, sample_indices=indices
+            ).actions_mean[0].item()
+        combined = fit_normalizer(
+            dataset=self.dataset, sample_indices=list(range(len(self.dataset)))
+        ).actions_mean[0].item()
+        low, high = sorted(task_means.values())
+        self.assertLess(low, combined)
+        self.assertLess(combined, high)
 
 
 if __name__ == "__main__":

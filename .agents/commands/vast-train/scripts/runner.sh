@@ -96,11 +96,19 @@ export MUJOCO_GL=egl
 export PYOPENGL_PLATFORM=egl
 export TRAIN_CONFIG
 
+# The uploaded config is renamed; only an exact copy selects the benchmark.
+if cmp -s "$TRAIN_CONFIG" configs/benchmark-rollouts.yaml; then
+  entrypoint=scripts/benchmark_rollouts.py
+else
+  test "$?" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
+  entrypoint=scripts/train.py
+fi
+
 setsid bash -c '
   set -o pipefail
-  /root/.local/bin/uv run --locked python scripts/train.py \
+  /root/.local/bin/uv run --locked python "$2" \
     --config "$TRAIN_CONFIG" 2>&1 | tee -a "$1"
-' bash "$LOG_FILE" &
+' bash "$LOG_FILE" "$entrypoint" &
 runner_pid=$!
 write_marker "${CONTROL_DIR}/state/runner-pid" "$runner_pid"
 

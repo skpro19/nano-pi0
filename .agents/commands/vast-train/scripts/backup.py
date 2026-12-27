@@ -16,6 +16,9 @@ import yaml
 from workflow_common import BUCKET, CHECKPOINT_BASE, REGION, REPO, RUNS_BASE, atomic_write, digest
 
 
+BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
+
+
 def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     """Keep remote proof generation separate from local verification."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -98,16 +101,23 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
     if not tensorboard_source.is_dir():
         raise RuntimeError(f"Missing TensorBoard run directory: {tensorboard_source}")
     destination = f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/"
+    tensorboard_destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/tensorboard/"
     excludes = ["--exclude", "*.tmp"]
+    tensorboard_excludes = ["--exclude", "baseline.json.tmp"]
     if final_proof is not None:
         latest = checkpoint_source / "latest.pt"
         proof = _final_proof(latest=latest, config_path=config_path, run_name=run_name)
-        # Sync can skip same-sized replacements based on timestamps alone.
+        # Force final copies because sync can skip same-sized replacements.
+        if proof["config_sha256"] == digest(BENCHMARK_CONFIG):
+            baseline = tensorboard_source / "baseline.json"
+            proof["baseline_sha256"] = digest(baseline)
+            _aws("s3", "cp", str(baseline), tensorboard_destination + "baseline.json", "--only-show-errors")
+            tensorboard_excludes.extend(["--exclude", "baseline.json"])
         _aws("s3", "cp", str(latest), destination + "latest.pt", "--only-show-errors")
         excludes.extend(["--exclude", "latest.pt"])
     _aws("s3", "sync", str(checkpoint_source), destination, *excludes, "--only-show-errors")
-    _aws("s3", "sync", str(tensorboard_source),
-         f"s3://{bucket}/{RUNS_BASE}/{run_name}/tensorboard/", "--only-show-errors")
+    _aws("s3", "sync", str(tensorboard_source), tensorboard_destination,
+         *tensorboard_excludes, "--only-show-errors")
     _aws("s3", "cp", str(config_path),
          f"s3://{bucket}/{RUNS_BASE}/{run_name}/train-config.yaml", "--only-show-errors")
     control_dir = config_path.parent
@@ -144,6 +154,17 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         return result
     objects = [(RUNS_BASE, "train-config.yaml", "config_sha256"),
                (CHECKPOINT_BASE, "latest.pt", "sha256")]
+    # The watcher exports its local config path from setup.env. Never let a
+    # substituted config or omitted baseline hash downgrade a benchmark run.
+    resolved_config = os.environ.get("RESOLVED_CONFIG")
+    verify_baseline = "baseline_sha256" in proof or os.environ.get("CONFIG_SLUG") == "000-benchmark-rollouts"
+    if BENCHMARK_CONFIG.is_file():
+        verify_baseline |= proof.get("config_sha256") == digest(BENCHMARK_CONFIG)
+    if verify_baseline and resolved_config and digest(Path(resolved_config)) != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: final proof does not match local config"
+        return result
+    if verify_baseline:
+        objects.append((RUNS_BASE, "tensorboard/baseline.json", "baseline_sha256"))
     for base, name, key in objects:
         try:
             checksum = _s3_digest(f"s3://{bucket}/{base}/{run_name}/{name}")
@@ -154,6 +175,8 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
             result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
             return result
     result["checkpoints"] = f"verified latest.pt step {expected_step} and train-config.yaml SHA-256"
+    if verify_baseline:
+        result["checkpoints"] += " and baseline.json SHA-256"
     with tempfile.TemporaryDirectory(prefix="nano-pi0-verify-") as directory:
         copied = _aws("s3", "cp", "--recursive", "--only-show-errors",
                       "--exclude", "*", "--include", "*tfevents*",

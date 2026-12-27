@@ -103,7 +103,7 @@ class CheckpointTests(unittest.TestCase):
         return max((self.root / "checkpoints").glob("*/latest.pt"))
 
     def test_validation_and_save_cadences_are_independent(self):
-        """Save periodic recovery files separately from the best validation score."""
+        """Save periodic files separately from the best validation score."""
         self.config["validation"]["every_n_steps"] = 2
         self.config["checkpoint"]["save_every_n_steps"] = 3
         with patch("scripts.train.validate", side_effect=[0.8, 0.4, 0.6, float("nan")]):
@@ -201,9 +201,23 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=1)
         path = self.latest()
         complete = torch.load(path, weights_only=True)
-        for key in ("model_identity", "action_expert", "normalizer"):
+        for key in ("episode_split", "model_identity", "action_expert", "normalizer"):
             state = dict(complete)
             del state[key]
+            torch.save(state, path)
+            with patch("nano_pi0.inference.NanoPi0") as policy:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    load_policy(ckpt_path=path)
+                policy.assert_not_called()
+        malformed = {
+            "model_identity": {},
+            "normalizer": {},
+            "action_expert": {},
+            "episode_split": {},
+        }
+        for key, value in malformed.items():
+            state = dict(complete)
+            state[key] = value
             torch.save(state, path)
             with patch("nano_pi0.inference.NanoPi0") as policy:
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):

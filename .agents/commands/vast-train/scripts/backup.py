@@ -169,7 +169,7 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
                 accumulator = EventAccumulator(path, size_guidance={"scalars": 0})
                 accumulator.Reload()
                 tags.update(accumulator.Tags().get("scalars", []))
-            found = sorted(tags & {"train/loss", "step/loss", "rollout/success_rate"})
+            found = sorted(tags & {"train/loss", "step/loss", "rollout/overall/success_rate"})
             if found:
                 result["tensorboard"] = "verified: " + ", ".join(found)
             else:

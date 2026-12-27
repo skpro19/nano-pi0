@@ -31,7 +31,7 @@ validation:
 rollout:
   enabled: true
   every_n_steps: 200
-  num_episodes: 10  # Cycle through held-out states with distinct noise seeds.
+  trials_per_task: 10  # Cycle each task's held-out states with distinct noise seeds.
   max_env_steps: 300
   execute_action_steps: 10
   seed: 42
@@ -41,7 +41,6 @@ checkpoint:
   save_dir: outputs/checkpoints
   save_every_n_steps: 200
   save_best: true
-  resume_from: null
 
 tensorboard:
   enabled: true

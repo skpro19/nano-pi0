@@ -26,12 +26,12 @@ TOP_LEVEL_KEYS = (
     "checkpoint",
     "tensorboard",
 )
-CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
+CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best")
 DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
-ROLLOUT_KEYS = ("enabled", "every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps", "seed")
+ROLLOUT_KEYS = ("enabled", "every_n_steps", "trials_per_task", "max_env_steps", "execute_action_steps", "seed")
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
@@ -47,6 +47,14 @@ def _require_keys(*, mapping, keys, scope):
         )
 
 
+def _require_exact_keys(*, mapping, keys, scope):
+    """Reject both missing and retired settings so old configs fail loudly."""
+    _require_keys(mapping=mapping, keys=keys, scope=scope)
+    unknown = [key for key in mapping if key not in keys]
+    if unknown:
+        raise ValueError(f"Unknown {scope} key(s): {', '.join(unknown)}")
+
+
 def load_config(*, path=CONFIG_PATH):
     """Load every required setting directly from YAML without applying defaults."""
     with open(path) as file:
@@ -54,7 +62,7 @@ def load_config(*, path=CONFIG_PATH):
     if not isinstance(config, dict):
         raise ValueError("Training configuration must be a YAML mapping")
 
-    _require_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
+    _require_exact_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
         ("vlm", VLM_KEYS),
         ("validation", VALIDATION_KEYS),
@@ -62,7 +70,7 @@ def load_config(*, path=CONFIG_PATH):
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
     ):
-        _require_keys(mapping=config[section], keys=keys, scope=section)
+        _require_exact_keys(mapping=config[section], keys=keys, scope=section)
     validate_config(config)
     return config
 
@@ -88,14 +96,14 @@ def dataset_paths(settings) -> dict[str, Path]:
 def validate_policy_config(config):
     """Require explicit model and dataset settings in both YAML and checkpoints."""
     _require_keys(mapping=config, keys=("model", "dataset"), scope="policy config")
-    _require_keys(mapping=config["dataset"], keys=DATASET_KEYS, scope="dataset")
+    _require_exact_keys(mapping=config["dataset"], keys=DATASET_KEYS, scope="dataset")
     dataset_paths(config["dataset"])
-    _require_keys(mapping=config["model"], keys=MODEL_KEYS, scope="model")
+    _require_exact_keys(mapping=config["model"], keys=MODEL_KEYS, scope="model")
     chunk_size = config["model"]["action_chunk_size"]
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("model.action_chunk_size must be a positive integer")
     expert = config["model"]["action_expert"]
-    _require_keys(mapping=expert, keys=ACTION_EXPERT_KEYS, scope="model.action_expert")
+    _require_exact_keys(mapping=expert, keys=ACTION_EXPERT_KEYS, scope="model.action_expert")
     for key in ACTION_EXPERT_KEYS:
         if type(expert[key]) is not int or expert[key] < 1:
             raise ValueError(f"model.action_expert.{key} must be a positive integer")
@@ -155,7 +163,7 @@ def validate_config(config):
         raise ValueError("rollout.enabled must be a boolean")
     if rollout["enabled"] and not validation["enabled"]:
         raise ValueError("rollout requires validation.enabled for held-out episodes")
-    for key in ("every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps"):
+    for key in ("every_n_steps", "trials_per_task", "max_env_steps", "execute_action_steps"):
         if type(rollout[key]) is not int or rollout[key] < 1:
             raise ValueError(f"rollout.{key} must be a positive integer")
     if rollout["execute_action_steps"] > chunk_size:
@@ -172,9 +180,6 @@ def validate_config(config):
     interval = checkpoint["save_every_n_steps"]
     if type(interval) is not int or interval < 1:
         raise ValueError("checkpoint.save_every_n_steps must be a positive integer")
-    resume = checkpoint["resume_from"]
-    if resume is not None and (not isinstance(resume, str) or not resume.strip()):
-        raise ValueError("checkpoint.resume_from must be a non-empty path or null")
 
     tensorboard = config["tensorboard"]
     if not isinstance(tensorboard["enabled"], bool):

@@ -272,7 +272,7 @@ def main() -> int:
         parser.error("Result already exists; do not resend a create request")
     result = {"version": 1, "offer_id": args.offer_id, "label": args.label,
               "recorded_at": now(), **send_create(offer_id=args.offer_id, label=args.label)}
-    # Persist before stdout/parent state updates, so resume can recover the result.
+    # Persist before stdout so an interrupted driver can read the recorded result.
     write_json(path=args.result, value=result)
     print(json.dumps(result))
     return 0

@@ -19,7 +19,7 @@ as options, let the user enter a custom path, and use their selection; do not
 pick a default config. If the tool is unavailable (for example noninteractive
 mode), ask for the path in plain text instead. Accept only optional
 `--plan`, `--branch <name>`, and `--expected-commit <sha>`. This workflow starts
-fresh runs only; there is no resume or sweep mode. Quote paths when constructing
+fresh runs only; there is no sweep mode. Quote paths when constructing
 commands.
 
 ```bash

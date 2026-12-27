@@ -37,7 +37,7 @@ def make_settings(**overrides):
         "rollout": {
             "enabled": False,
             "every_n_steps": 2,
-            "num_episodes": 2,
+            "trials_per_task": 2,
             "execute_action_steps": 1,
             "max_env_steps": 10,
             "seed": 42,
@@ -47,7 +47,6 @@ def make_settings(**overrides):
             "save_dir": "outputs/checkpoints",
             "save_every_n_steps": 1,
             "save_best": True,
-            "resume_from": None,
         },
         "tensorboard": {
             "enabled": True,
@@ -99,6 +98,7 @@ class ConfigTests(unittest.TestCase):
             ("vlm", "revision"),
             ("validation", "fraction"),
             ("rollout", "seed"),
+            ("rollout", "trials_per_task"),
             ("checkpoint", "save_dir"),
             ("tensorboard", "log_dir"),
         ):
@@ -151,6 +151,23 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(tasks=tasks), self.assertRaisesRegex(ValueError, "dataset.tasks"):
                 self.load_settings(dataset={"root": "datasets", "tasks": tasks})
 
+    def test_retired_and_unknown_keys_fail(self):
+        """Removed settings like checkpoint.resume_from must fail loudly."""
+        settings = make_settings()
+        settings["checkpoint"]["resume_from"] = "outputs/checkpoints/old/latest.pt"
+        with self.assertRaisesRegex(ValueError, "resume_from"):
+            self.load_mapping(settings)
+
+        settings = make_settings()
+        settings["rollout"]["num_episodes"] = 10
+        with self.assertRaisesRegex(ValueError, "num_episodes"):
+            self.load_mapping(settings)
+
+        settings = make_settings()
+        settings["dataset"]["extra"] = "value"
+        with self.assertRaisesRegex(ValueError, "extra"):
+            self.load_mapping(settings)
+
     def test_invalid_model_settings_fail(self):
         """Model dimensions must be positive integers compatible with embeddings and attention."""
         with self.assertRaisesRegex(ValueError, "model.action_expert"):
@@ -194,7 +211,7 @@ class ConfigTests(unittest.TestCase):
 
         for key, value in [
             ("enabled", 1), ("save_best", None), ("save_every_n_steps", 0),
-            ("save_every_n_steps", True), ("save_dir", ""), ("resume_from", 3),
+            ("save_every_n_steps", True), ("save_dir", ""),
         ]:
             checkpoint = {**make_settings()["checkpoint"], key: value}
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
@@ -225,6 +242,16 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(section="tensorboard", key=key, value=value):
                 with self.assertRaisesRegex(ValueError, key):
                     self.load_settings(tensorboard=tensorboard)
+
+        base_rollout = make_settings()["rollout"]
+        for key, value in [
+            ("enabled", 1), ("every_n_steps", 0), ("trials_per_task", 0),
+            ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
+        ]:
+            rollout = {**base_rollout, key: value}
+            with self.subTest(section="rollout", key=key, value=value):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.load_settings(rollout=rollout)
 
 
 class LoggingTests(unittest.TestCase):

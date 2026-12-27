@@ -38,12 +38,12 @@ class PromptAndSyntaxTest(unittest.TestCase):
                      "check-handoff.py", "local-wrapper-lease.sh"):
             self.assertTrue((SCRIPTS / name).is_file(), name)
 
-    def test_no_old_toy_act_or_resume_references(self):
+    def test_no_retired_cli_references(self):
         for path in [PROJECT / ".agents/commands/vast-train.md", *sorted(SCRIPTS.iterdir())]:
             if not path.is_file() or path.suffix not in {".md", ".py", ".sh"}:
                 continue
             text = path.read_text()
-            for needle in ("toy-act", "act_v2", "act-v2", "--resume"):
+            for needle in ("toy-act", "act_v2", "act-v2"):
                 self.assertNotIn(needle, text, f"{path} contains {needle}")
 
     def test_shell_scripts_parse(self):
@@ -57,9 +57,9 @@ class WorkflowArgumentTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             workflow.parse_args(argv=[])
 
-    def test_resume_flag_is_rejected(self):
+    def test_unknown_flag_is_rejected(self):
         with self.assertRaises(SystemExit):
-            workflow.parse_args(argv=["--config", "configs/train.yaml", "--resume", "i1234567890ab"])
+            workflow.parse_args(argv=["--config", "configs/train.yaml", "--unknown", "value"])
 
     def test_plan_and_branch_parse(self):
         args = workflow.parse_args(argv=["--config", "configs/train.yaml", "--plan", "--branch", "main"])
@@ -68,11 +68,9 @@ class WorkflowArgumentTest(unittest.TestCase):
 
 
 class PlanCoreTest(unittest.TestCase):
-    def _config_copy(self, directory: Path, *, resume_from: str = "null") -> Path:
-        text = (PROJECT / "configs/train.yaml").read_text()
-        text = text.replace("resume_from: null", f"resume_from: {resume_from}")
+    def _config_copy(self, directory: Path) -> Path:
         path = directory / "train.yaml"
-        path.write_text(text)
+        path.write_text((PROJECT / "configs/train.yaml").read_text())
         return path
 
     def test_plan_rejects_mutable_revision(self):
@@ -101,18 +99,6 @@ class PlanCoreTest(unittest.TestCase):
             self.assertEqual(workflow_common.digest(snapshot), manifest["config_sha256"])
             self.assertEqual(json.loads((iteration / "state.json").read_text())["status"], "planned")
             self.assertTrue((iteration / "summary.txt").is_file())
-
-    def test_resume_from_checkpoint_is_rejected_for_fresh_runs(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            config = self._config_copy(root, resume_from="outputs/checkpoints/old/latest.pt")
-            directory = root / "iteration"
-            directory.mkdir()
-            with mock.patch.object(workflow, "git_preflight", return_value="a" * 40):
-                with self.assertRaisesRegex(workflow_common.Blocked, "resume_from"):
-                    workflow.create_iteration(directory=directory, source=config,
-                                              journal=workflow.Journal(directory=directory),
-                                              expected_commit=None, branch="main")
 
     def test_non_plan_runs_full_workflow_with_mocked_stages(self):
         with tempfile.TemporaryDirectory() as temp:

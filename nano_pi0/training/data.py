@@ -86,7 +86,7 @@ def loader_generators(*, train_loader, val_loader):
 
 def build_data(config, *, checkpoint=None):
     """Build loaders with either a new split and fit or the saved preprocessing."""
-    dataset = LiberoSpatialDataset()
+    dataset = LiberoSpatialDataset(H=config["model"]["action_chunk_size"])
     seed = config["seed"]
     validation = config["validation"]
     if validation["enabled"]:

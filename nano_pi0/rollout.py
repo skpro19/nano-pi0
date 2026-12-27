@@ -12,7 +12,6 @@ import h5py
 import numpy as np
 import torch
 
-from nano_pi0.constants import ACTION_CHUNK_SIZE
 from nano_pi0.inference import predict_action_chunk
 from nano_pi0.libero_demo import DEFAULT_DEMO, resolve_model_assets, task_spec, text
 
@@ -118,8 +117,9 @@ def run_episode(
     max_env_steps: int = 300,
     viewer: Any = None):
     """Run receding-horizon control and return success, steps and exit reason."""
-    if execute_action_steps < 1 or execute_action_steps > ACTION_CHUNK_SIZE:
-        raise ValueError(f"execute_action_steps must be between 1 and {ACTION_CHUNK_SIZE}")
+    chunk_size = policy["model"].action_chunk_size
+    if not 1 <= execute_action_steps <= chunk_size:
+        raise ValueError(f"execute_action_steps must be between 1 and {chunk_size}")
 
     step = 0
     while step < max_env_steps:

@@ -1,30 +1,22 @@
 import torch 
 import torch.nn as nn 
 
-from nano_pi0.constants import (
-        ACTION_CHUNK_SIZE,
-        ROBOT_STATE_DIM,
-        ACTION_DIM,
-        D_VLM,
-        D_MODEL,
-        DECODER_NHEAD,
-        DECODER_LAYERS,
-    )
-
+from nano_pi0.constants import ACTION_DIM, ROBOT_STATE_DIM
 from nano_pi0.embeddings import pos_embed_actions, pos_embed_tau
+
 
 class ActionExpert(nn.Module):
 
-    
-    def __init__(self,
-                *,
-                nhead: int = DECODER_NHEAD,
-                d_model: int = D_MODEL,
-                d_vlm: int = D_VLM,
-                robot_state_dim: int = ROBOT_STATE_DIM,
-                action_dim: int = ACTION_DIM,
-                num_layers: int = DECODER_LAYERS):
-        
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        nhead: int,
+        num_layers: int,
+        d_vlm: int,
+        robot_state_dim: int = ROBOT_STATE_DIM,
+        action_dim: int = ACTION_DIM):
+        """Build the configured decoder and project the frozen VLM's token features."""
         super().__init__()
         self.d_model = d_model
         self.nhead = nhead

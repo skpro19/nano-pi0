@@ -18,6 +18,10 @@ def make_settings(**overrides):
         "num_steps": 1,
         "learning_rate": 0.001,
         "seed": 42,
+        "model": {
+            "action_chunk_size": 8,
+            "action_expert": {"d_model": 96, "nhead": 6, "num_layers": 3},
+        },
         "vlm": {"revision": "snapshot"},
         "num_workers": 0,
         "persistent_workers": False,
@@ -72,6 +76,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(config["batch_size"], 2)
         self.assertEqual(config["seed"], 42)
+        self.assertEqual(config["model"], make_settings()["model"])
         self.assertTrue(config["validation"]["enabled"])
         self.assertNotIn("seed", config["validation"])
         self.assertTrue(config["tensorboard"]["enabled"])
@@ -79,12 +84,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_missing_required_keys_fail(self):
         """Both top-level and nested required settings must be present."""
-        settings = make_settings()
-        del settings["batch_size"]
-        with self.assertRaisesRegex(ValueError, "batch_size"):
-            self.load_mapping(settings)
+        for key in ("batch_size", "model"):
+            settings = make_settings()
+            del settings[key]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.load_mapping(settings)
 
         for section, key in (
+            ("model", "action_chunk_size"),
+            ("model", "action_expert"),
             ("vlm", "revision"),
             ("validation", "fraction"),
             ("rollout", "seed"),
@@ -97,6 +105,39 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     self.load_mapping(settings)
 
+        for key in ("d_model", "nhead", "num_layers"):
+            settings = make_settings()
+            del settings["model"]["action_expert"][key]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.load_mapping(settings)
+
+    def test_invalid_model_settings_fail(self):
+        """Model dimensions must be positive integers compatible with embeddings and attention."""
+        with self.assertRaisesRegex(ValueError, "model.action_expert"):
+            self.load_settings(model={"action_chunk_size": 8, "action_expert": []})
+        for key in ("action_chunk_size", "d_model", "nhead", "num_layers"):
+            for value in (True, 0, -1, 2.5):
+                model = make_settings()["model"]
+                section = model if key == "action_chunk_size" else model["action_expert"]
+                section[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    self.load_settings(model=model)
+
+        for width, heads, message in ((99, 3, "even"), (96, 5, "divisible")):
+            model = make_settings()["model"]
+            model["action_expert"].update(d_model=width, nhead=heads)
+            with self.subTest(width=width), self.assertRaisesRegex(ValueError, message):
+                self.load_settings(model=model)
+
+    def test_rollout_steps_are_bounded_by_configured_chunk_size(self):
+        """The chunk limit is inclusive and applies even when rollout is disabled."""
+        settings = make_settings()
+        settings["rollout"]["execute_action_steps"] = settings["model"]["action_chunk_size"]
+        self.assertEqual(self.load_mapping(settings), settings)
+        settings["rollout"]["execute_action_steps"] += 1
+        with self.assertRaisesRegex(ValueError, "rollout.execute_action_steps"):
+            self.load_mapping(settings)
+
     def test_invalid_settings_fail_before_training(self):
         """Reject invalid numeric ranges, worker combinations and ambiguous flags."""
         for key, value in [
@@ -106,7 +147,7 @@ class ConfigTests(unittest.TestCase):
             ("seed", True), ("seed", "42"),
             ("num_workers", -1), ("num_workers", 1.5), ("persistent_workers", True),
             ("shuffle", "false"), ("pin_memory", 1), ("drop_last", None),
-            ("validation", []), ("tensorboard", "disabled"), ("vlm", "snapshot"),
+            ("model", None), ("validation", []), ("tensorboard", "disabled"), ("vlm", "snapshot"),
         ]:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.load_settings(**{key: value})

@@ -5,8 +5,6 @@ from pathlib import Path
 
 import yaml
 
-from nano_pi0.constants import ACTION_CHUNK_SIZE
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "configs" / "train.yaml"
 
@@ -20,6 +18,7 @@ TOP_LEVEL_KEYS = (
     "num_steps",
     "learning_rate",
     "seed",
+    "model",
     "vlm",
     "validation",
     "rollout",
@@ -27,6 +26,8 @@ TOP_LEVEL_KEYS = (
     "tensorboard",
 )
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
+MODEL_KEYS = ("action_chunk_size", "action_expert")
+ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
 ROLLOUT_KEYS = ("enabled", "every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps", "seed")
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
@@ -35,6 +36,8 @@ TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
 def _require_keys(*, mapping, keys, scope):
     """Raise one clear error listing every missing required key."""
+    if not isinstance(mapping, dict):
+        raise ValueError(f"{scope} must be a YAML mapping")
     missing = [key for key in keys if key not in mapping]
     if missing:
         raise ValueError(
@@ -51,15 +54,17 @@ def load_config(*, path=CONFIG_PATH):
 
     _require_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
+        ("model", MODEL_KEYS),
         ("vlm", VLM_KEYS),
         ("validation", VALIDATION_KEYS),
         ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
     ):
-        if not isinstance(config[section], dict):
-            raise ValueError(f"{section} must be a YAML mapping")
         _require_keys(mapping=config[section], keys=keys, scope=section)
+    _require_keys(
+        mapping=config["model"]["action_expert"], keys=ACTION_EXPERT_KEYS, scope="model.action_expert"
+    )
 
     validate_config(config)
     return config
@@ -83,6 +88,19 @@ def validate_config(config):
         raise ValueError("learning_rate must be a positive finite number")
     if type(config["seed"]) is not int:
         raise ValueError("seed must be an integer")
+
+    chunk_size = config["model"]["action_chunk_size"]
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("model.action_chunk_size must be a positive integer")
+    expert = config["model"]["action_expert"]
+    for key in ACTION_EXPERT_KEYS:
+        if type(expert[key]) is not int or expert[key] < 1:
+            raise ValueError(f"model.action_expert.{key} must be a positive integer")
+    # Sinusoidal embeddings split the width into equal sine and cosine halves.
+    if expert["d_model"] % 2:
+        raise ValueError("model.action_expert.d_model must be even")
+    if expert["d_model"] % expert["nhead"]:
+        raise ValueError("model.action_expert.d_model must be divisible by nhead")
 
     revision = config["vlm"]["revision"]
     if not isinstance(revision, str) or not revision.strip():
@@ -114,8 +132,8 @@ def validate_config(config):
     for key in ("every_n_steps", "num_episodes", "max_env_steps", "execute_action_steps"):
         if type(rollout[key]) is not int or rollout[key] < 1:
             raise ValueError(f"rollout.{key} must be a positive integer")
-    if rollout["execute_action_steps"] > ACTION_CHUNK_SIZE:
-        raise ValueError("rollout.execute_action_steps exceeds the action chunk size")
+    if rollout["execute_action_steps"] > chunk_size:
+        raise ValueError("rollout.execute_action_steps exceeds model.action_chunk_size")
     if type(rollout["seed"]) is not int:
         raise ValueError("rollout.seed must be an integer")
 

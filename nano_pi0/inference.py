@@ -58,9 +58,9 @@ def predict_action_chunk(
     instructions: list[str],
     robot_states: torch.Tensor,
     cam_obs: tuple[torch.Tensor, ...],
-    num_action_steps: int = 10):
-
-    """Predict denormalized action chunk from the policy and the observations."""
+    num_action_steps: int = 10,
+    initial_noise: torch.Tensor | None = None):
+    """Predict denormalized actions, optionally starting from caller-sampled noise."""
     
     if num_action_steps <= 0:
         raise ValueError("num_action_steps must be greater than 0")
@@ -81,8 +81,14 @@ def predict_action_chunk(
     # normalize inputs
     norm_robot_states = normalizer.normalize_robot_states(robot_states=robot_states).to(device)    
     
-    # initial noisy actions
-    noisy_actions = torch.randn(B, model.action_chunk_size, ACTION_DIM, device=device)
+    # Keep the usual single RNG draw unless the caller supplies per-example noise.
+    shape = (B, model.action_chunk_size, ACTION_DIM)
+    if initial_noise is None:
+        noisy_actions = torch.randn(*shape, device=device)
+    elif initial_noise.shape != shape:
+        raise ValueError(f"initial_noise must have shape {shape}")
+    else:
+        noisy_actions = initial_noise.to(device)
     
     # generate False padded mask
     is_padded = torch.zeros(B, model.action_chunk_size, dtype=torch.bool, device=device)

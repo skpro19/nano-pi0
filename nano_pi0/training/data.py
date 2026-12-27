@@ -8,12 +8,12 @@ from torch.utils.data import DataLoader, RandomSampler, Subset
 
 from nano_pi0.dataset import LiberoSpatialDataset
 from nano_pi0.normalizer import Normalizer
-from nano_pi0.training.config import dataset_path
+from nano_pi0.training.config import dataset_paths
 
 
 def split_episodes(*, dataset, fraction: float, seed: int):
     """Split complete demonstrations into seeded train and validation subsets."""
-    episodes = list(dict.fromkeys(dataset.episode))
+    episodes = list(dict.fromkeys(dataset.episode_key))
     if len(episodes) < 2:
         raise ValueError("Validation requires at least two episodes")
 
@@ -30,7 +30,7 @@ def _partition(*, dataset, validation_episodes):
     """Preserve source frame order when rebuilding either subset."""
     train_indices = []
     validation_indices = []
-    for idx, episode in enumerate(dataset.episode):
+    for idx, episode in enumerate(dataset.episode_key):
         if episode in validation_episodes:
             validation_indices.append(idx)
         else:
@@ -63,13 +63,13 @@ def episode_split(*, train_loader, val_loader):
         validation_ids = []
     else:
         dataset = train_loader.dataset.dataset
-        validation_ids = list(dict.fromkeys(dataset.episode[i] for i in val_loader.dataset.indices))
+        validation_ids = list(dict.fromkeys(dataset.episode_key[i] for i in val_loader.dataset.indices))
     validation_set = set(validation_ids)
-    train_ids = [key for key in dict.fromkeys(dataset.episode) if key not in validation_set]
+    train_ids = [key for key in dict.fromkeys(dataset.episode_key) if key not in validation_set]
 
     # Include ordering, camera contents and chunk layout, not just generic demo IDs.
     digest = hashlib.sha256()
-    digest.update(repr((dataset.episode, dataset.instructions, dataset.H)).encode())
+    digest.update(repr((dataset.episode_key, dataset.instructions, dataset.H)).encode())
     for tensor in (dataset.actions_padded, dataset.robot_states, *dataset.cameras.values()):
         digest.update(tensor.numpy())
     return {"train": train_ids, "validation": validation_ids, "fingerprint": digest.hexdigest()}
@@ -89,7 +89,7 @@ def build_data(config, *, checkpoint=None):
     """Build loaders with either a new split and fit or the saved preprocessing."""
     dataset = LiberoSpatialDataset(
         H=config["model"]["action_chunk_size"],
-        hdf5_file=dataset_path(config["dataset"]),
+        task_files=dataset_paths(config["dataset"]),
     )
     seed = config["seed"]
     validation = config["validation"]

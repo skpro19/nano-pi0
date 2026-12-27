@@ -18,6 +18,8 @@ class FakeEpisodeDataset:
             "demo_0", "demo_0", "demo_1", "demo_1",
             "demo_2", "demo_2", "demo_3", "demo_3",
         ]
+        # Scheduler identity pairs each demo with its task.
+        self.episode_key = [("pick", episode) for episode in self.episode]
 
     def __len__(self):
         return len(self.episode)
@@ -47,13 +49,14 @@ class FakeStatsDataset:
 class FakeTrainingDataset:
     """Provide two mini episodes with padding rows for build_data() tests."""
 
-    def __init__(self, *, H=3, hdf5_file=None):
-        self.hdf5_file = hdf5_file
+    def __init__(self, *, H=3, task_files=None):
+        self.task_files = task_files
         self.H = H
         self.episode = [
             "demo_0", "demo_0", "demo_0",
             "demo_1", "demo_1", "demo_1",
         ]
+        self.episode_key = [("pick", episode) for episode in self.episode]
         self.actions_padded = torch.tensor([
             [0.0, 0.0],
             [2.0, 2.0],
@@ -152,10 +155,10 @@ class SplitEpisodesTests(unittest.TestCase):
             list(range(len(dataset))),
         )
 
-        validation_episodes = {dataset.episode[idx] for idx in val_a.indices}
+        validation_episodes = {dataset.episode_key[idx] for idx in val_a.indices}
         self.assertEqual(len(validation_episodes), 1)
         for idx in train_a.indices:
-            self.assertNotIn(dataset.episode[idx], validation_episodes)
+            self.assertNotIn(dataset.episode_key[idx], validation_episodes)
 
 
 class FitNormalizerTests(unittest.TestCase):
@@ -212,7 +215,7 @@ class BuildDataTests(unittest.TestCase):
         with patch("nano_pi0.training.data.LiberoSpatialDataset", FakeTrainingDataset):
             train_loader, val_loader, _ = build_data(config)
 
-        self.assertEqual(val_loader.dataset.dataset.hdf5_file.name, "pick_demo.hdf5")
+        self.assertEqual(val_loader.dataset.dataset.task_files["pick"].name, "pick_demo.hdf5")
         self.assertIsNot(train_loader.generator, val_loader.generator)
         train_generator_state = train_loader.sampler.generator.get_state()
         before = torch.get_rng_state()

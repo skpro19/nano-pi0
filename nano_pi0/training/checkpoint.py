@@ -15,9 +15,18 @@ FORMAT_VERSION = 8
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",
+    "episode_split",
     "model_identity",
     "action_expert",
     "normalizer",
+)
+MODEL_IDENTITY_KEYS = ("vlm_id", "vlm_revision", "expert", "heads")
+NORMALIZER_KEYS = (
+    "actions_mean",
+    "actions_std",
+    "robot_states_mean",
+    "robot_states_std",
+    "eps",
 )
 
 
@@ -42,7 +51,23 @@ def read_checkpoint(path: Path):
     missing = [key for key in REQUIRED_PAYLOAD_KEYS if key not in state]
     if missing:
         raise ValueError(f"Missing required checkpoint key(s): {', '.join(missing)}")
+    _validate_payload(state=state)
     return state
+
+
+def _validate_payload(*, state):
+    """Check saved split, identity and normalizer shapes before inference loads them."""
+    split = state["episode_split"]
+    if not isinstance(split, dict) or not {"train", "validation", "fingerprint"} <= split.keys():
+        raise ValueError("Invalid checkpoint episode_split")
+    identity = state["model_identity"]
+    if not isinstance(identity, dict) or not set(MODEL_IDENTITY_KEYS) <= identity.keys():
+        raise ValueError("Invalid checkpoint model_identity")
+    if not isinstance(state["action_expert"], dict) or not state["action_expert"]:
+        raise ValueError("Invalid checkpoint action_expert")
+    normalizer = state["normalizer"]
+    if not isinstance(normalizer, dict) or not set(NORMALIZER_KEYS) <= normalizer.keys():
+        raise ValueError("Invalid checkpoint normalizer")
 
 
 def _model_identity(model):
@@ -83,7 +108,7 @@ class CheckpointRun:
         self.identity = _model_identity(model)
 
     def save_step(self, *, step, train_loss, val_loss, success_rate):
-        """Track every finite improvement independently from periodic recovery saves."""
+        """Track every finite improvement independently from periodic saves."""
         if not self.settings["enabled"]:
             return
         improved = val_loss is not None and math.isfinite(val_loss) and val_loss < self.best_val_loss

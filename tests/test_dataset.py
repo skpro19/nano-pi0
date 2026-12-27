@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 
 from nano_pi0.constants import CAMERA_OBS_KEYS, ROBOT_STATE_OBS_KEY
 from nano_pi0.dataset import LiberoSpatialDataset
-from nano_pi0.training.data import build_data, fit_normalizer
+from nano_pi0.training.data import build_data, episode_split, fit_normalizer
 
 
 def write_task_file(
@@ -218,16 +218,16 @@ class TaskSamplingVerificationTests(unittest.TestCase):
         """Batches sample tasks by training-frame share, not equally per task."""
         directory = self.enterContext(TemporaryDirectory())
         root = Path(directory)
-        # Both tasks keep one training demo after a 50% split: 2 vs 5 frames.
+        # Both tasks keep one training demo after a 50% split: 500 vs 1250 frames.
         write_task_file(
             path=root / "first_demo.hdf5",
             instruction="pick up the bowl",
-            episode_lengths=[2, 2],
+            episode_lengths=[500, 500],
         )
         write_task_file(
             path=root / "second_demo.hdf5",
             instruction="place the bowl on the plate",
-            episode_lengths=[5, 5],
+            episode_lengths=[1250, 1250],
             action_offset=1000.0,
             state_offset=500.0,
         )
@@ -250,13 +250,14 @@ class TaskSamplingVerificationTests(unittest.TestCase):
             task: sum(1 for idx in train_indices if dataset.task[idx] == task)
             for task in ("first", "second")
         }
-        self.assertEqual(expected, {"first": 2, "second": 5})
+        self.assertEqual(expected, {"first": 500, "second": 1250})
 
+        # Sample 500 early batches so a task-grouped sampler cannot pass by epoch totals.
         observed = {"first": 0, "second": 0}
         for step, batch in enumerate(train_loader):
             for task in batch["task"]:
                 observed[task] += 1
-            if step == 999:
+            if step == 499:
                 break
         total = sum(observed.values())
         expected_total = sum(expected.values())
@@ -265,6 +266,57 @@ class TaskSamplingVerificationTests(unittest.TestCase):
         self.assertAlmostEqual(first_share, expected_first_share, delta=0.03)
         # Frame-uniform leaves the bigger task dominant instead of a 50/50 mix.
         self.assertGreater(abs(first_share - 0.5), 0.15)
+
+
+class SplitProvenanceTests(unittest.TestCase):
+    def test_saved_split_and_fingerprint_track_each_task_and_data(self):
+        """Checkpoint provenance keeps task-qualified episodes and reacts to data changes."""
+        directory = self.enterContext(TemporaryDirectory())
+        root = Path(directory)
+        task_files = {
+            "first": write_task_file(
+                path=root / "first_demo.hdf5",
+                instruction="pick up the bowl",
+                episode_lengths=[3, 4],
+            ),
+            "second": write_task_file(
+                path=root / "second_demo.hdf5",
+                instruction="place the bowl on the plate",
+                episode_lengths=[2, 3],
+                action_offset=1000.0,
+                state_offset=500.0,
+            ),
+        }
+        dataset = LiberoSpatialDataset(H=2, task_files=task_files)
+        config = {
+            "dataset": {"root": str(root), "tasks": ["first", "second"]},
+            "model": {"action_chunk_size": 2},
+            "batch_size": 2,
+            "shuffle": False,
+            "num_workers": 0,
+            "pin_memory": False,
+            "drop_last": False,
+            "persistent_workers": False,
+            "seed": 7,
+            "validation": {"enabled": True, "fraction": 0.5},
+        }
+        train_loader, val_loader, _ = build_data(config)
+        split = episode_split(train_loader=train_loader, val_loader=val_loader)
+        # Overlapping demo names stay paired with their own task in both subsets.
+        self.assertEqual(len(split["validation"]), 2)
+        self.assertEqual({task for task, _ in split["validation"]}, {"first", "second"})
+        self.assertEqual({task for task, _ in split["train"]}, {"first", "second"})
+        self.assertEqual(set(split["train"]) & set(split["validation"]), set())
+        self.assertEqual(
+            set(split["train"]) | set(split["validation"]),
+            {("first", "demo_0"), ("first", "demo_1"), ("second", "demo_0"), ("second", "demo_1")},
+        )
+        self.assertEqual(len(split["fingerprint"]), 64)
+
+        # Changing a loaded frame must change the data fingerprint.
+        train_loader.dataset.dataset.robot_states[0] += 1
+        changed = episode_split(train_loader=train_loader, val_loader=val_loader)
+        self.assertNotEqual(split["fingerprint"], changed["fingerprint"])
 
 
 if __name__ == "__main__":

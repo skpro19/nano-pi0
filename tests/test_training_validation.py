@@ -47,7 +47,8 @@ class FakeStatsDataset:
 class FakeTrainingDataset:
     """Provide two mini episodes with padding rows for build_data() tests."""
 
-    def __init__(self, *, H=3):
+    def __init__(self, *, H=3, hdf5_file=None):
+        self.hdf5_file = hdf5_file
         self.H = H
         self.episode = [
             "demo_0", "demo_0", "demo_0",
@@ -197,6 +198,7 @@ class BuildDataTests(unittest.TestCase):
     def test_validation_loader_preserves_training_rng(self):
         """Validation iteration must not change the next training shuffle."""
         config = {
+            "dataset": {"root": "datasets/test", "tasks": ["pick"]},
             "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": True,
@@ -210,6 +212,7 @@ class BuildDataTests(unittest.TestCase):
         with patch("nano_pi0.training.data.LiberoSpatialDataset", FakeTrainingDataset):
             train_loader, val_loader, _ = build_data(config)
 
+        self.assertEqual(val_loader.dataset.dataset.hdf5_file.name, "pick_demo.hdf5")
         self.assertIsNot(train_loader.generator, val_loader.generator)
         train_generator_state = train_loader.sampler.generator.get_state()
         before = torch.get_rng_state()
@@ -225,6 +228,7 @@ class BuildDataTests(unittest.TestCase):
     def test_training_shuffle_is_seeded_and_repeatable(self):
         """Persistent workers must not change the shuffle across epochs."""
         config = {
+            "dataset": {"root": "datasets/test", "tasks": ["pick"]},
             "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": True,
@@ -249,6 +253,7 @@ class BuildDataTests(unittest.TestCase):
         """Check the no-validation path keeps every frame and all loaders."""
         dataset = FakeTrainingDataset()
         config = {
+            "dataset": {"root": "datasets/test", "tasks": ["pick"]},
             "model": {"action_chunk_size": 3},
             "batch_size": 2,
             "shuffle": False,

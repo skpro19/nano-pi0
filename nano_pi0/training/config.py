@@ -18,6 +18,7 @@ TOP_LEVEL_KEYS = (
     "num_steps",
     "learning_rate",
     "seed",
+    "dataset",
     "model",
     "vlm",
     "validation",
@@ -26,6 +27,7 @@ TOP_LEVEL_KEYS = (
     "tensorboard",
 )
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best", "resume_from")
+DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
@@ -54,7 +56,6 @@ def load_config(*, path=CONFIG_PATH):
 
     _require_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
-        ("model", MODEL_KEYS),
         ("vlm", VLM_KEYS),
         ("validation", VALIDATION_KEYS),
         ("rollout", ROLLOUT_KEYS),
@@ -62,12 +63,43 @@ def load_config(*, path=CONFIG_PATH):
         ("tensorboard", TENSORBOARD_KEYS),
     ):
         _require_keys(mapping=config[section], keys=keys, scope=section)
-    _require_keys(
-        mapping=config["model"]["action_expert"], keys=ACTION_EXPERT_KEYS, scope="model.action_expert"
-    )
-
     validate_config(config)
     return config
+
+
+def dataset_path(settings) -> Path:
+    """Build the single task's demo path without requiring local dataset files."""
+    root = settings["root"]
+    if not isinstance(root, str) or not root.strip():
+        raise ValueError("dataset.root must be a non-empty string")
+    tasks = settings["tasks"]
+    if not isinstance(tasks, list) or len(tasks) != 1:
+        raise ValueError("dataset.tasks must be a list containing exactly one task")
+    task = tasks[0]
+    if not isinstance(task, str) or not task.strip() or any(char in task for char in "/\\.:"):
+        raise ValueError("dataset.tasks must contain a non-empty task name without a path or extension")
+    return PROJECT_ROOT / root / f"{task}_demo.hdf5"
+
+
+def validate_policy_config(config):
+    """Require explicit model and dataset settings in both YAML and checkpoints."""
+    _require_keys(mapping=config, keys=("model", "dataset"), scope="policy config")
+    _require_keys(mapping=config["dataset"], keys=DATASET_KEYS, scope="dataset")
+    dataset_path(config["dataset"])
+    _require_keys(mapping=config["model"], keys=MODEL_KEYS, scope="model")
+    chunk_size = config["model"]["action_chunk_size"]
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("model.action_chunk_size must be a positive integer")
+    expert = config["model"]["action_expert"]
+    _require_keys(mapping=expert, keys=ACTION_EXPERT_KEYS, scope="model.action_expert")
+    for key in ACTION_EXPERT_KEYS:
+        if type(expert[key]) is not int or expert[key] < 1:
+            raise ValueError(f"model.action_expert.{key} must be a positive integer")
+    # Sinusoidal embeddings split the width into equal sine and cosine halves.
+    if expert["d_model"] % 2:
+        raise ValueError("model.action_expert.d_model must be even")
+    if expert["d_model"] % expert["nhead"]:
+        raise ValueError("model.action_expert.d_model must be divisible by nhead")
 
 
 def validate_config(config):
@@ -89,18 +121,8 @@ def validate_config(config):
     if type(config["seed"]) is not int:
         raise ValueError("seed must be an integer")
 
+    validate_policy_config(config)
     chunk_size = config["model"]["action_chunk_size"]
-    if type(chunk_size) is not int or chunk_size < 1:
-        raise ValueError("model.action_chunk_size must be a positive integer")
-    expert = config["model"]["action_expert"]
-    for key in ACTION_EXPERT_KEYS:
-        if type(expert[key]) is not int or expert[key] < 1:
-            raise ValueError(f"model.action_expert.{key} must be a positive integer")
-    # Sinusoidal embeddings split the width into equal sine and cosine halves.
-    if expert["d_model"] % 2:
-        raise ValueError("model.action_expert.d_model must be even")
-    if expert["d_model"] % expert["nhead"]:
-        raise ValueError("model.action_expert.d_model must be divisible by nhead")
 
     revision = config["vlm"]["revision"]
     if not isinstance(revision, str) or not revision.strip():

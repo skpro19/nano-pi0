@@ -9,10 +9,10 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
-from nano_pi0.training.config import PROJECT_ROOT
+from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split, loader_generators
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 
 def _capture_generators(generators):
@@ -60,14 +60,13 @@ def _atomic_save(*, state, path: Path):
         temporary.unlink(missing_ok=True)
 
 
-def checkpoint_model_config(state):
-    """Recover the fixed architecture for format-3 checkpoints predating model settings."""
-    if "model" in state["config"]:
-        return state["config"]["model"]
-    return {
-        "action_chunk_size": 50,
-        "action_expert": {"d_model": 128, "nhead": 4, "num_layers": 10},
-    }
+def read_checkpoint(path: Path):
+    """Reject incompatible files before training or inference allocates the policy."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or state.get("format_version") != FORMAT_VERSION:
+        raise ValueError(f"Unsupported checkpoint format_version: expected {FORMAT_VERSION}")
+    validate_policy_config(state.get("config"))
+    return state
 
 
 def load_checkpoint(config):
@@ -75,9 +74,7 @@ def load_checkpoint(config):
     source = config["checkpoint"]["resume_from"]
     if source is None:
         return None
-    state = torch.load(PROJECT_ROOT / source, map_location="cpu", weights_only=True)
-    if not isinstance(state, dict) or state.get("format_version") != FORMAT_VERSION:
-        raise ValueError("Unsupported checkpoint format_version")
+    state = read_checkpoint(PROJECT_ROOT / source)
     run_id = state["run_id"]
     if not run_id or Path(run_id).name != run_id or run_id == "..":
         raise ValueError("Invalid checkpoint run_id")
@@ -86,7 +83,10 @@ def load_checkpoint(config):
 
     # Logging, save cadence and the total step target may change independently.
     original = state["config"]
-    if checkpoint_model_config(state) != config["model"]:
+    # Allow relocating the same task; the episode fingerprint checks the data itself.
+    if original["dataset"]["tasks"] != config["dataset"]["tasks"]:
+        raise ValueError("Incompatible checkpoint setting: dataset.tasks")
+    if original["model"] != config["model"]:
         raise ValueError("Incompatible checkpoint setting: model")
     for key in ("batch_size", "shuffle", "drop_last", "learning_rate", "seed"):
         if original[key] != config[key]:

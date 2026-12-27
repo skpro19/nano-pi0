@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nano_pi0.inference import load_policy
-from nano_pi0.libero_demo import DEFAULT_DEMO, live_viewer
+from nano_pi0.libero_demo import live_viewer
 from nano_pi0.rollout import DEFAULT_LIBERO_CHECKOUT, open_episode, run_episode
 
 
@@ -19,8 +19,8 @@ def parse_args(*, argv: list[str] | None = None):
     """Parse command-line arguments for one rollout episode."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True, help="path to the trained checkpoint")
-    parser.add_argument("--demo-file", type=Path, default=DEFAULT_DEMO,
-                        help="original LIBERO task HDF5 file (defaults to the local smoke-test demo)")
+    parser.add_argument("--demo-file", type=Path,
+                        help="override the LIBERO task HDF5 file stored in the checkpoint config")
     parser.add_argument("--episode", default="demo_0", help="HDF5 episode name (default: demo_0)")
     parser.add_argument("--execute-steps", type=int, default=10,
                         help="actions to execute per predicted chunk (default: 10)")
@@ -39,7 +39,7 @@ def main():
         raise ValueError("CUDA is not available")
     policy = load_policy(ckpt_path=args.checkpoint, device=torch.device("cuda"))
     with open_episode(
-        demo_file=args.demo_file,
+        demo_file=args.demo_file or policy["demo_file"],
         episode_name=args.episode,
         libero_checkout=args.libero_checkout,
     ) as (env, instruction, observation):

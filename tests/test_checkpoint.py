@@ -9,6 +9,7 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 import torch
 from torch import nn
 
+from nano_pi0.inference import load_policy
 from nano_pi0.training.checkpoint import _atomic_save
 from scripts.train import run_training
 
@@ -16,7 +17,7 @@ from scripts.train import run_training
 class TinyEpisodes:
     """Expose enough observations to exercise real splitting, batching and normalization."""
 
-    def __init__(self, *, H=1):
+    def __init__(self, *, H=1, hdf5_file=None):
         self.episode = [f"demo_{i // 3}" for i in range(9)]
         self.instructions = "test"
         self.H = H
@@ -62,6 +63,7 @@ class CheckpointTests(unittest.TestCase):
         self.enterContext(patch("nano_pi0.training.data.LiberoSpatialDataset", TinyEpisodes))
         self.config = {
             "seed": 7,
+            "dataset": {"root": str(self.root), "tasks": ["pick"]},
             "model": {
                 "action_chunk_size": 1,
                 "action_expert": {"d_model": 2, "nhead": 1, "num_layers": 1},
@@ -196,12 +198,31 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 10)
 
     def test_reject_old_checkpoint(self):
-        """Never migrate or rename files from the validation-only format."""
+        """Reject even a fully populated v3 checkpoint before constructing either policy."""
         self.train(num_steps=1)
         path = self.latest()
-        torch.save({"format_version": 2}, path)
+        state = torch.load(path, weights_only=True)
+        self.assertEqual(state["format_version"], 4)
+        state["format_version"] = 3
+        torch.save(state, path)
         with self.assertRaisesRegex(ValueError, "format_version"):
             self.train(num_steps=2, resume=path)
+        with patch("nano_pi0.inference.NanoPi0") as policy:
+            with self.assertRaisesRegex(ValueError, "format_version"):
+                load_policy(ckpt_path=path)
+            policy.assert_not_called()
+
+    def test_missing_policy_settings(self):
+        """Never substitute defaults for missing v4 model or dataset settings."""
+        path = self.root / "incomplete.pt"
+        for key in ("model", "dataset"):
+            config = self.config.copy()
+            del config[key]
+            torch.save({"format_version": 4, "config": config}, path)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                load_policy(ckpt_path=path)
+            with self.assertRaisesRegex(ValueError, key):
+                self.train(num_steps=2, resume=path)
 
     def test_incompatible_resume(self):
         """Reject a changed optimizer configuration or dataset before any new updates."""
@@ -211,6 +232,9 @@ class CheckpointTests(unittest.TestCase):
             self.train(num_steps=2, resume=path)
         with patch.dict(self.config, vlm={"revision": "other"}), self.assertRaisesRegex(ValueError, "vlm.revision"):
             self.train(num_steps=2, resume=path)
+        with patch.dict(self.config["dataset"], tasks=["place"]):
+            with self.assertRaisesRegex(ValueError, "dataset.tasks"):
+                self.train(num_steps=2, resume=path)
         changed = TinyEpisodes()
         changed.robot_states[0] += 1
         with patch("nano_pi0.training.data.LiberoSpatialDataset", return_value=changed):

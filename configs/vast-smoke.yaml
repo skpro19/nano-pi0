@@ -8,6 +8,11 @@ num_steps: 4
 learning_rate: 0.001
 seed: 42
 
+dataset:
+  root: datasets/libero_spatial
+  tasks:
+    - pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
+
 model:
   action_chunk_size: 50
   action_expert:

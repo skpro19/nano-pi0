@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader, RandomSampler, Subset
 
 from nano_pi0.dataset import LiberoSpatialDataset
 from nano_pi0.normalizer import Normalizer
+from nano_pi0.training.config import dataset_path
 
 
 def split_episodes(*, dataset, fraction: float, seed: int):
@@ -86,7 +87,10 @@ def loader_generators(*, train_loader, val_loader):
 
 def build_data(config, *, checkpoint=None):
     """Build loaders with either a new split and fit or the saved preprocessing."""
-    dataset = LiberoSpatialDataset(H=config["model"]["action_chunk_size"])
+    dataset = LiberoSpatialDataset(
+        H=config["model"]["action_chunk_size"],
+        hdf5_file=dataset_path(config["dataset"]),
+    )
     seed = config["seed"]
     validation = config["validation"]
     if validation["enabled"]:

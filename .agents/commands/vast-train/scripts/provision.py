@@ -42,7 +42,24 @@ OFFER_MINIMUMS = {
 }
 
 
-def local_preflight(journal: Journal) -> None:
+def validate_local_dataset(config: dict) -> None:
+    """Require the configured Vast dataset root and every selected task file locally."""
+    from nano_pi0.training.config import dataset_paths
+
+    settings = config["dataset"]
+    if settings["root"] != DATASET_PATH:
+        raise Blocked(
+            f"Vast runs transfer only {DATASET_PATH}; dataset.root is {settings['root']!r}"
+        )
+    local_dataset = REPO / DATASET_PATH
+    if not local_dataset.is_dir():
+        raise Blocked(f"Local dataset directory is missing: {DATASET_PATH}")
+    for task, path in dataset_paths(settings).items():
+        if not path.is_file():
+            raise Blocked(f"Configured dataset task file is missing: {task} ({path})")
+
+
+def local_preflight(journal: Journal, *, config: dict) -> None:
     """Verify local tools, Vast access, the S3 bucket, and the locked environment."""
     for command in ("vastai", "aws", "jq", "ssh", "ssh-keyscan", "scp", "git", "tmux",
                     "flock", "ss", "curl", "uv", "timeout"):
@@ -62,9 +79,7 @@ def local_preflight(journal: Journal) -> None:
                       "check AWS permissions")
     verify_s3_access()
     load_hf_token(journal)
-    local_dataset = REPO / DATASET_PATH
-    if not local_dataset.is_dir() or not any(local_dataset.rglob("*.hdf5")):
-        raise Blocked(f"Local dataset directory is missing or empty: {DATASET_PATH}")
+    validate_local_dataset(config)
     journal.run(args=["uv", "lock", "--check"], log_path=journal.directory / "preflight.log")
 
 

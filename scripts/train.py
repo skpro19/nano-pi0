@@ -21,6 +21,13 @@ from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.metrics import EpochMSE
 
 
+def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the training config path into a dedicated CLI entry point."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=CONFIG_PATH)
+    return parser.parse_args(argv)
+
+
 def train(*, config_path=CONFIG_PATH):
     """Prepare one experiment and run its step schedule."""
     config = load_config(path=config_path)
@@ -99,6 +106,18 @@ def run_training(*, config, device):
                     val_loss=val_loss,
                 )
 
+            save_cadence = step % config["checkpoint"]["save_every_n_steps"] == 0
+            save_final = step == config["num_steps"]
+            checkpoint_enabled = config["checkpoint"]["enabled"]
+            if checkpoint_enabled and (report or save_cadence or save_final):
+                # Publish a checkpoint before expensive rollout evaluation so backup discovery can start.
+                run.save_step(
+                    step=step,
+                    train_loss=train_loss if train_loss is not None else train_metric.mean(),
+                    val_loss=val_loss,
+                    success_rate=None,
+                )
+
             # Rollout selection is independent of validation loss and periodic saves.
             success_rate = None
             if rollout["enabled"] and step % rollout["every_n_steps"] == 0:
@@ -119,9 +138,7 @@ def run_training(*, config, device):
             if writer is not None and (report or success_rate is not None):
                 writer.flush()
 
-            save_cadence = step % config["checkpoint"]["save_every_n_steps"] == 0
-            save_final = step == config["num_steps"]
-            if config["checkpoint"]["enabled"] and (report or success_rate is not None or save_cadence or save_final):
+            if checkpoint_enabled and success_rate is not None:
                 run.save_step(
                     step=step,
                     train_loss=train_loss if train_loss is not None else train_metric.mean(),
@@ -133,7 +150,5 @@ def run_training(*, config, device):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default=CONFIG_PATH)
-    args = parser.parse_args()
+    args = parse_args()
     train(config_path=args.config)

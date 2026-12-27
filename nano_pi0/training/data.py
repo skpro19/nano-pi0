@@ -84,12 +84,17 @@ def episode_split(*, train_loader, val_loader):
     return {"train": train_ids, "validation": validation_ids, "fingerprint": digest.hexdigest()}
 
 
-def build_data(config):
-    """Build loaders with a fresh split and normalization fitted on its train frames."""
-    dataset = LiberoSpatialDataset(
+def build_dataset(config):
+    """Build the configured multi-task dataset with the training action horizon."""
+    return LiberoSpatialDataset(
         H=config["model"]["action_chunk_size"],
         task_files=dataset_paths(config["dataset"]),
     )
+
+
+def build_data(config):
+    """Build loaders with a fresh split and normalization fitted on its train frames."""
+    dataset = build_dataset(config)
     seed = config["seed"]
     validation = config["validation"]
     if validation["enabled"]:
@@ -121,6 +126,11 @@ def build_data(config):
         persistent_workers=config["persistent_workers"],
         **shared,
     )
+    # An empty loader would otherwise spin forever without advancing global_step.
+    if len(train_loader) == 0:
+        raise ValueError(
+            "Training loader contains no batches; check batch_size, drop_last and validation fraction"
+        )
     val_loader = None
     if val_set is not None:
         # Even an unshuffled loader draws a base seed; isolate it from training RNG.

@@ -53,6 +53,7 @@ class LiberoSpatialDataset(Dataset):
         padded_total = 0
         expected_layout = None
         for task, hdf5_file in self.task_files.items():
+            task_start_samples = sample_total
             with h5py.File(hdf5_file, mode="r") as file:
                 data = file["data"]
                 instruction = json.loads(data.attrs["problem_info"])["language_instruction"]
@@ -130,6 +131,10 @@ class LiberoSpatialDataset(Dataset):
 
                     sample_total += length
                     padded_total += length + H - 1
+
+            # Every configured task must contribute usable demonstrations to training.
+            if sample_total == task_start_samples:
+                raise ValueError(f"Task {task!r} contains no demonstrations")
 
         if not self.cum_size:
             raise ValueError("task_files contain no demonstrations")

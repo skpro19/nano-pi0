@@ -67,10 +67,13 @@ import torch
 import transformers
 import yaml
 
-assert torch.cuda.is_available(), "CUDA unavailable"
-assert "RTX 4090" in torch.cuda.get_device_name(0), "GPU is not an RTX 4090"
+if not torch.cuda.is_available():
+    raise RuntimeError("CUDA unavailable")
+if "RTX 4090" not in torch.cuda.get_device_name(0):
+    raise RuntimeError("GPU is not an RTX 4090")
 libero_root = Path("third_party/LIBERO/libero/libero").resolve()
-assert (libero_root / "assets").is_dir(), "LIBERO assets missing"
+if not (libero_root / "assets").is_dir():
+    raise RuntimeError("LIBERO assets missing")
 paths = {
     "benchmark_root": str(libero_root),
     "assets": str(libero_root / "assets"),
@@ -90,6 +93,7 @@ renderer = mujoco.Renderer(model, height=84, width=84)
 renderer.update_scene(data)
 frame = renderer.render()
 renderer.close()
-assert frame.shape == (84, 84, 3) and str(frame.dtype) == "uint8"
+if frame.shape != (84, 84, 3) or str(frame.dtype) != "uint8":
+    raise RuntimeError(f"Unexpected rendered frame shape/dtype: {frame.shape}/{frame.dtype}")
 print("CUDA/imports/EGL/LIBERO verified")
 PY

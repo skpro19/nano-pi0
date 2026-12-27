@@ -11,32 +11,46 @@ import sys
 import tempfile
 import time
 
-import yaml
-
 from workflow_common import (
     BUCKET, CHECKPOINT_BASE, DATASET_PATH, HEARTBEAT_SECONDS, HELPERS, LIBERO_COMMIT, LIBERO_URL,
     PROFILE, REGION, REPO, RUNS_BASE, Blocked, Journal, atomic_write, digest,
     load_hf_token, scp_args, ssh_args, write_env, write_json,
 )
 
+sys.path.insert(0, str(REPO))
+from nano_pi0.training.config import dataset_paths, load_config
 
-def dataset_manifest(local_root: Path, *, journal: Journal | None = None) -> dict:
-    """Build a deterministic size/SHA-256 manifest for every dataset file."""
+
+def dataset_manifest(
+    configured_files: dict[str, Path],
+    *,
+    local_root: Path,
+    journal: Journal | None = None) -> dict:
+    """Build a deterministic size/SHA-256 manifest for only the configured task files."""
+    if not configured_files:
+        raise Blocked("No dataset task files are configured")
+    entries = []
+    for task, path in configured_files.items():
+        try:
+            relative = path.relative_to(local_root).as_posix()
+        except ValueError as error:
+            raise Blocked(f"Configured task {task!r} falls outside dataset root") from error
+        if not path.is_file():
+            raise Blocked(f"Configured dataset task file is missing: {task} ({path})")
+        entries.append((relative, path))
+    entries.sort()
     files = {}
-    paths = sorted(item for item in local_root.rglob("*") if item.is_file())
     if journal:
-        journal.progress(text=f"Hashing {len(paths):,} local dataset files (SHA-256)")
+        journal.progress(text=f"Hashing {len(entries):,} configured dataset files (SHA-256)")
     next_update = time.monotonic() + HEARTBEAT_SECONDS
-    for path in paths:
-        files[path.relative_to(local_root).as_posix()] = {
+    for relative, path in entries:
+        files[relative] = {
             "bytes": path.stat().st_size,
             "sha256": digest(path),
         }
         if journal and time.monotonic() >= next_update:
-            journal.progress(text=f"Hashed {len(files):,}/{len(paths):,} dataset files")
+            journal.progress(text=f"Hashed {len(files):,}/{len(entries):,} dataset files")
             next_update = time.monotonic() + HEARTBEAT_SECONDS
-    if not files:
-        raise Blocked(f"Dataset directory is empty: {local_root}")
     if journal:
         size = sum(entry["bytes"] for entry in files.values())
         journal.progress(text=f"Dataset manifest ready: {len(files):,} files, {size / 2**30:.2f} GiB")
@@ -49,13 +63,16 @@ def upload_dataset(
     local_root: Path,
     manifest: dict,
     manifest_path: Path) -> None:
-    """Publish the manifest only after the dataset sync succeeds."""
+    """Publish only configured dataset files and the manifest to S3."""
     write_json(path=manifest_path, value=manifest)
-    journal.run(args=["aws", "s3", "sync", str(local_root),
-                      f"s3://{BUCKET}/{DATASET_PATH}/", "--profile", PROFILE,
-                      "--region", REGION, "--only-show-errors"],
+    sync_args = ["aws", "s3", "sync", str(local_root),
+                 f"s3://{BUCKET}/{DATASET_PATH}/", "--profile", PROFILE,
+                 "--region", REGION, "--only-show-errors", "--exclude", "*"]
+    for relative in sorted(manifest["files"]):
+        sync_args.extend(["--include", relative])
+    journal.run(args=sync_args,
                 timeout=7200, log_path=journal.directory / "dataset-upload.log",
-                description="Sync local dataset to S3", console_output=False)
+                description="Sync configured dataset files to S3", console_output=False)
     journal.run(args=["aws", "s3", "cp", str(manifest_path),
                       f"s3://{BUCKET}/{DATASET_PATH}.manifest.json", "--profile", PROFILE,
                       "--region", REGION, "--only-show-errors"],
@@ -101,29 +118,38 @@ def transfer_secrets(*, journal: Journal, run: dict) -> None:
              destination="/workspace/nano-pi0/.vast-train/hf.env", service="Hugging Face")
 
 
-def prepare_dataset(*, journal: Journal, run: dict, directory: Path) -> None:
-    """Sync and independently verify the dataset without exposing AWS credentials to Python."""
+def prepare_dataset(*, journal: Journal, run: dict, directory: Path, config: dict) -> None:
+    """Sync and independently verify the configured dataset without exposing AWS credentials."""
     local_root = REPO / DATASET_PATH
-    manifest = dataset_manifest(local_root, journal=journal)
+    manifest = dataset_manifest(
+        dataset_paths(config["dataset"]), local_root=local_root, journal=journal)
     manifest_path = directory / "dataset-manifest.json"
     upload_dataset(journal=journal, local_root=local_root, manifest=manifest,
                    manifest_path=manifest_path)
     journal.run(args=scp_args(run=run, source=manifest_path,
                               destination="/workspace/nano-pi0/.vast-train/dataset-manifest.json"),
                 timeout=120, description="Copy dataset manifest to instance")
-    script = (
-        "set -euo pipefail\n"
-        "cd /workspace/nano-pi0\n"
-        "set -a\n"
-        "source .vast-train/s3-env.env\n"
-        "set +a\n"
-        f"mkdir -p {shlex.quote(DATASET_PATH)}\n"
-        "AWS_MAX_ATTEMPTS=10 AWS_RETRY_MODE=adaptive aws s3 sync "
-        f"s3://{BUCKET}/{DATASET_PATH}/ {shlex.quote(DATASET_PATH)}/ --only-show-errors\n"
-    )
+    script_lines = [
+        "set -euo pipefail",
+        "cd /workspace/nano-pi0",
+        "set -a",
+        "source .vast-train/s3-env.env",
+        "set +a",
+        f"mkdir -p {shlex.quote(DATASET_PATH)}",
+    ]
+    # Fetch only manifest-listed files so unrelated S3 objects are never downloaded.
+    for relative in sorted(manifest["files"]):
+        destination = f"{DATASET_PATH}/{relative}"
+        script_lines.append(f"mkdir -p {shlex.quote(str(Path(destination).parent))}")
+        script_lines.append(
+            "AWS_MAX_ATTEMPTS=10 AWS_RETRY_MODE=adaptive aws s3 cp "
+            f"{shlex.quote(f's3://{BUCKET}/{DATASET_PATH}/{relative}')} "
+            f"{shlex.quote(destination)} --only-show-errors"
+        )
+    script = "\n".join(script_lines) + "\n"
     journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
                 timeout=7200, log_path=Path(run["run_dir"]) / "setup.log", sensitive=True,
-                description="Download dataset from S3 to instance")
+                description="Download configured dataset files from S3 to instance")
     script = (
         f"export DATASET_PATH={shlex.quote(DATASET_PATH)}\n"
         "export DATASET_MANIFEST=.vast-train/dataset-manifest.json\n"
@@ -184,13 +210,16 @@ def setup(
     journal: Journal,
     state: dict,
     config_path: Path,
+    config_sha256: str,
     commit: str,
     save: Callable[[], None],
     branch: str) -> None:
     """Complete and verify remote prerequisites before allowing launch."""
+    if digest(config_path) != config_sha256:
+        raise Blocked("Training config snapshot digest does not match manifest")
     run = state["run"]
     run_dir = Path(run["run_dir"])
-    config = yaml.safe_load(config_path.read_text())
+    config = load_config(path=config_path)
     log_path = run_dir / "setup.log"
     script = (
         f"export GIT_COMMIT={shlex.quote(commit)}\n"
@@ -205,8 +234,18 @@ def setup(
     journal.run(args=scp_args(run=run, source=config_path,
                               destination="/workspace/nano-pi0/.vast-train/train-config.yaml"),
                 timeout=120, log_path=log_path, description="Copy training configuration")
+    uploaded = journal.run(
+        args=ssh_args(
+            run=run,
+            command="sha256sum /workspace/nano-pi0/.vast-train/train-config.yaml"),
+        timeout=60,
+        log_path=log_path,
+        description="Verify uploaded training configuration checksum")
+    uploaded_sha256 = uploaded.stdout.split()[0] if uploaded.stdout.split() else ""
+    if uploaded_sha256 != config_sha256:
+        raise Blocked("Uploaded training configuration checksum does not match manifest")
     transfer_secrets(journal=journal, run=run)
-    prepare_dataset(journal=journal, run=run, directory=journal.directory)
+    prepare_dataset(journal=journal, run=run, directory=journal.directory, config=config)
     verify_vlm(journal=journal, run=run, revision=config["vlm"]["revision"])
     state["lease"] = allocate_lease(journal=journal, run=run)
     save()

@@ -133,6 +133,20 @@ class MultiTaskDatasetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "task name"):
             LiberoSpatialDataset(H=self.H, task_files={" ": self.task_files["first"]})
 
+    def test_task_with_no_usable_demonstrations_fails(self):
+        """Every configured task must contribute at least one usable sample."""
+        with TemporaryDirectory() as directory:
+            empty = write_task_file(
+                path=Path(directory) / "empty_demo.hdf5",
+                instruction="empty",
+                episode_lengths=[0],
+            )
+            with self.assertRaisesRegex(ValueError, "Task 'empty' contains no demonstrations"):
+                LiberoSpatialDataset(
+                    H=self.H,
+                    task_files={"first": self.task_files["first"], "empty": empty},
+                )
+
 
 class MultiTaskNormalizerTests(unittest.TestCase):
     def setUp(self):
@@ -266,6 +280,32 @@ class TaskSamplingVerificationTests(unittest.TestCase):
         self.assertAlmostEqual(first_share, expected_first_share, delta=0.03)
         # Frame-uniform leaves the bigger task dominant instead of a 50/50 mix.
         self.assertGreater(abs(first_share - 0.5), 0.15)
+
+
+class LoaderGuardTests(unittest.TestCase):
+    def test_drop_last_empty_loader_is_rejected(self):
+        """A loader that can yield no batches must fail instead of spinning forever."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_task_file(
+                path=root / "first_demo.hdf5",
+                instruction="pick up the bowl",
+                episode_lengths=[3],
+            )
+            config = {
+                "dataset": {"root": str(root), "tasks": ["first"]},
+                "model": {"action_chunk_size": 2},
+                "batch_size": 4,
+                "shuffle": False,
+                "num_workers": 0,
+                "pin_memory": False,
+                "drop_last": True,
+                "persistent_workers": False,
+                "seed": 42,
+                "validation": {"enabled": False, "fraction": 0.1},
+            }
+            with self.assertRaisesRegex(ValueError, "contains no batches"):
+                build_data(config)
 
 
 class SplitProvenanceTests(unittest.TestCase):

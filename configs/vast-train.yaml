@@ -1,0 +1,44 @@
+batch_size: 20
+shuffle: true
+num_workers: 4
+pin_memory: true
+drop_last: false
+persistent_workers: true
+num_steps: 10000
+learning_rate: 0.0003
+seed: 42
+
+model:
+  action_chunk_size: 50
+  action_expert:
+    d_model: 128
+    nhead: 4
+    num_layers: 10
+
+vlm:
+  revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
+
+validation:
+  enabled: true
+  fraction: 0.1
+  every_n_steps: 200
+
+rollout:
+  enabled: true
+  every_n_steps: 200
+  num_episodes: 10  # Cycle through held-out states with distinct noise seeds.
+  max_env_steps: 300
+  execute_action_steps: 10
+  seed: 42
+
+checkpoint:
+  enabled: true
+  save_dir: outputs/checkpoints
+  save_every_n_steps: 200
+  save_best: true
+  resume_from: null
+
+tensorboard:
+  enabled: true
+  log_dir: outputs/tensorboard
+  log_every_n_steps: 1

@@ -17,6 +17,7 @@ from workflow_common import BUCKET, CHECKPOINT_BASE, REGION, REPO, RUNS_BASE, at
 
 
 BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
+FOLLOWUP_CONFIG = REPO / "configs/benchmark-followup.yaml"
 
 
 def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
@@ -103,16 +104,17 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
     destination = f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/"
     tensorboard_destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/tensorboard/"
     excludes = ["--exclude", "*.tmp"]
-    tensorboard_excludes = ["--exclude", "baseline.json.tmp"]
+    tensorboard_excludes = ["--exclude", "*.tmp"]
     if final_proof is not None:
         latest = checkpoint_source / "latest.pt"
         proof = _final_proof(latest=latest, config_path=config_path, run_name=run_name)
         # Force final copies because sync can skip same-sized replacements.
-        if proof["config_sha256"] == digest(BENCHMARK_CONFIG):
-            baseline = tensorboard_source / "baseline.json"
-            proof["baseline_sha256"] = digest(baseline)
-            _aws("s3", "cp", str(baseline), tensorboard_destination + "baseline.json", "--only-show-errors")
-            tensorboard_excludes.extend(["--exclude", "baseline.json"])
+        for config, name in ((BENCHMARK_CONFIG, 'baseline'), (FOLLOWUP_CONFIG, 'followup')):
+            if proof['config_sha256'] == digest(config):
+                artifact = tensorboard_source / f'{name}.json'
+                proof[f'{name}_sha256'] = digest(artifact)
+                _aws('s3', 'cp', str(artifact), tensorboard_destination + artifact.name, '--only-show-errors')
+                tensorboard_excludes.extend(['--exclude', artifact.name])
         _aws("s3", "cp", str(latest), destination + "latest.pt", "--only-show-errors")
         excludes.extend(["--exclude", "latest.pt"])
     _aws("s3", "sync", str(checkpoint_source), destination, *excludes, "--only-show-errors")
@@ -160,11 +162,16 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
     verify_baseline = "baseline_sha256" in proof or os.environ.get("CONFIG_SLUG") == "000-benchmark-rollouts"
     if BENCHMARK_CONFIG.is_file():
         verify_baseline |= proof.get("config_sha256") == digest(BENCHMARK_CONFIG)
-    if verify_baseline and resolved_config and digest(Path(resolved_config)) != proof.get("config_sha256"):
+    verify_followup = 'followup_sha256' in proof or os.environ.get('CONFIG_SLUG') == '000-benchmark-followup'
+    if FOLLOWUP_CONFIG.is_file():
+        verify_followup |= proof.get('config_sha256') == digest(FOLLOWUP_CONFIG)
+    if (verify_baseline or verify_followup) and resolved_config and digest(Path(resolved_config)) != proof.get("config_sha256"):
         result["checkpoints"] = "failed: final proof does not match local config"
         return result
     if verify_baseline:
         objects.append((RUNS_BASE, "tensorboard/baseline.json", "baseline_sha256"))
+    if verify_followup:
+        objects.append((RUNS_BASE, 'tensorboard/followup.json', 'followup_sha256'))
     for base, name, key in objects:
         try:
             checksum = _s3_digest(f"s3://{bucket}/{base}/{run_name}/{name}")
@@ -177,6 +184,8 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
     result["checkpoints"] = f"verified latest.pt step {expected_step} and train-config.yaml SHA-256"
     if verify_baseline:
         result["checkpoints"] += " and baseline.json SHA-256"
+    if verify_followup:
+        result['checkpoints'] += ' and followup.json SHA-256'
     with tempfile.TemporaryDirectory(prefix="nano-pi0-verify-") as directory:
         copied = _aws("s3", "cp", "--recursive", "--only-show-errors",
                       "--exclude", "*", "--include", "*tfevents*",

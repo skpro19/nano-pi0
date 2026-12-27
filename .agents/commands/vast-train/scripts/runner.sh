@@ -101,7 +101,12 @@ if cmp -s "$TRAIN_CONFIG" configs/benchmark-rollouts.yaml; then
   entrypoint=scripts/benchmark_rollouts.py
 else
   test "$?" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
-  entrypoint=scripts/train.py
+  if cmp -s "$TRAIN_CONFIG" configs/benchmark-followup.yaml; then
+    entrypoint=scripts/benchmark_followup.py
+  else
+    test "$?" -eq 1 || { echo "ERROR: cannot compare follow-up config" >&2; exit 1; }
+    entrypoint=scripts/train.py
+  fi
 fi
 
 setsid bash -c '

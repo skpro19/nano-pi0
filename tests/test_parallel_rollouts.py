@@ -1,10 +1,11 @@
 """Exercise the spawned rollout protocol without LIBERO, a checkpoint or CUDA."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import json
 import multiprocessing as mp
 import random
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -92,6 +93,43 @@ class ParallelRolloutsTest(unittest.TestCase):
                 {**job, "success": i != 0, "steps": steps, "exit_reason": "success" if i else "step_limit"}
                 for i, (job, steps) in enumerate(zip(jobs, [300, 1, 11, 10, 300], strict=True))
             ])
+
+    def test_widths_and_first_actions(self):
+        """Exercise full pools and slot reuse without starting sixteen simulators."""
+        for width in (1, 2, 4, 8, 16):
+            for batch_size in sorted({1, width}):
+                with self.subTest(width=width, batch_size=batch_size):
+                    jobs = [_job(i) for i in range(width + 1)]
+                    slots = [Mock() for _ in range(width)]
+                    for i, slot in enumerate(slots):
+                        # Give the first slot a second trial after two rounds.
+                        replies = [("inputs", i), ("inputs", -1), ("done", (True, 11, "success"))]
+                        if i == 0:
+                            replies.extend([("inputs", width), ("done", (True, 1, "success"))])
+                        slot.recv.side_effect = replies
+
+                    def predict(*, policy, batch):
+                        return np.array([np.full((10, 2), i, dtype=np.float32) for i, _ in batch])
+
+                    with (
+                        patch.object(parallel, "_workers", return_value=nullcontext(slots)) as workers,
+                        patch.object(parallel, "_predict", side_effect=predict) as predictions,
+                    ):
+                        results = parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=jobs,
+                                                             settings=_SETTINGS, width=width,
+                                                             batch_size=batch_size, capture_first=True)
+                    workers.assert_called_once_with(width)
+                    sizes = [len(call.kwargs["batch"]) for call in predictions.call_args_list]
+                    self.assertEqual(sizes, [batch_size] * (2 * width // batch_size) + [1])
+                    for i, record in enumerate(json.loads(json.dumps(results))):
+                        self.assertEqual(record["first_actions"], [[float(i), float(i)]] * 10)
+                        self.assertNotIn("first_actions", jobs[i])
+
+    def test_invalid_pool_sizes(self):
+        for width, batch_size in [(0, 1), (3, 3), (32, 1), (1, 2), (4, 2), (16, 4)]:
+            with self.assertRaisesRegex(ValueError, "width"):
+                parallel.evaluate_parallel(policy={}, jobs=[], settings=_SETTINGS,
+                                           width=width, batch_size=batch_size)
 
     def test_worker_error_and_timeout_reap_children(self):
         before = set(mp.active_children())

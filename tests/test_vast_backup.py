@@ -35,6 +35,9 @@ class BackupTest(unittest.TestCase):
         self.benchmark.parent.mkdir()
         self.benchmark.write_bytes(b'# benchmark\n' + self.config.read_bytes())
         self.enterContext(mock.patch.object(backup, 'BENCHMARK_CONFIG', self.benchmark))
+        self.followup = self.root / 'configs/benchmark-followup.yaml'
+        self.followup.write_bytes(b'# followup\n' + self.config.read_bytes())
+        self.enterContext(mock.patch.object(backup, 'FOLLOWUP_CONFIG', self.followup))
         self.latest = self.root / 'checkpoints/run/latest.pt'
         self.latest.parent.mkdir(parents=True)
         self.events = self.root / 'runs/run/events.tfevents'
@@ -67,7 +70,9 @@ esac
 while [ ! -f "$ROOT/.vast-train/state/run-status" ]; do sleep 0.01; done
 printf '%s\\n' "$@" > "$ROOT/args"
 ''')
-        for entrypoint in ('train', 'benchmark_rollouts'):
+        for entrypoint, source in [('train', self.config), ('benchmark_rollouts', self.benchmark),
+                                   ('benchmark_followup', self.followup)]:
+            self.config.write_bytes(source.read_bytes())
             result = subprocess.run(['bash', '-c', runner], capture_output=True, text=True,
                                     env={**os.environ, 'TRAIN_CONFIG': str(self.config)}, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -76,7 +81,15 @@ printf '%s\\n' "$@" > "$ROOT/args"
                               '--config', str(self.config)])
             (self.state / 'completed').unlink()
             (self.state / 'run-status').unlink()
-            self.config.write_bytes(self.benchmark.read_bytes())
+
+    def test_followup_requires_result(self):
+        """No final proof or teardown authorization without the comparison artifact."""
+        self.config.write_bytes(self.followup.read_bytes())
+        self.latest.write_bytes(b'checkpoint')
+        with mock.patch.object(backup, '_s3_digest', side_effect=[backup.digest(self.config),
+                                                                 backup.digest(self.latest), 'bad']):
+            result = backup.verify(run_name='run', expected_step=42, proof=self._proof())
+        self.assertIn('mismatch for tensorboard/followup.json', result['checkpoints'])
 
     def test_benchmark_final_backup(self):
         """Require a final baseline copy, but allow periodic sync before it exists."""

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from create_request import OWNED_LABEL
+from create_request import OWNED_LABEL, verified_rejection
 from provision import _read_receipt, _wait_for_created_instance, cleanup_unlaunched
 from workflow_common import Blocked, Journal, atomic_write, instances, lock, write_json
 
@@ -74,8 +74,11 @@ def reconcile(*, directory: Path, state: dict, journal: Journal) -> None:
         write_json(path=directory / 'state.json', value=state)
 
     identity = receipt.get('instance_id')
-    if receipt['outcome'] == 'rejected' and attempt['status'] == 'create_requested':
-        if any(r.get('label') == label for r in instances(journal)):
+    if (attempt['status'] == 'create_requested' and 'instance_id' not in attempt
+            and verified_rejection(receipt)):
+        records = instances(journal)
+        journal.progress(text=f'Vast inventory: {len(records)} instance(s) on account')
+        if any(r.get('label') == label for r in records):
             raise Blocked('Rejection conflicts with a live rental')
         attempt['status'] = 'removed'
         state['failure_cleanup'] = 'creation_rejected'

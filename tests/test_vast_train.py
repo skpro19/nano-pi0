@@ -9,6 +9,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+import h5py
+import numpy as np
+import yaml
+
 PROJECT = Path(__file__).resolve().parents[1]
 SCRIPTS = PROJECT / ".agents/commands/vast-train/scripts"
 if str(SCRIPTS) not in sys.path:
@@ -21,6 +25,7 @@ import provision
 import s3_presign
 import setup_run
 import ssh_endpoint
+import verify_dataset
 import workflow
 import workflow_common
 
@@ -33,7 +38,7 @@ class PromptAndSyntaxTest(unittest.TestCase):
         for name in ("workflow.py", "workflow_common.py", "provision.py", "setup_run.py",
                      "s3_presign.py", "create_request.py", "ssh_endpoint.py", "hardware_gate.py",
                      "backup.py", "verify-vlm.py", "hardware-probe.sh", "network-gate.sh",
-                     "git-preflight.sh", "remote-setup.sh", "verify-dataset.sh", "runner.sh",
+                     "git-preflight.sh", "remote-setup.sh", "verify-dataset.sh", "verify_dataset.py", "runner.sh",
                      "start-services.sh", "ckpt-bkp-wrapper.sh", "local-watcher.sh",
                      "check-handoff.py", "local-wrapper-lease.sh"):
             self.assertTrue((SCRIPTS / name).is_file(), name)
@@ -81,6 +86,15 @@ class PlanCoreTest(unittest.TestCase):
             with self.assertRaisesRegex(workflow_common.Blocked, "vlm.revision"):
                 workflow.validate_training_config(config_path=config)
 
+    def test_plan_rejects_unsupported_dataset_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = self._config_copy(Path(temp))
+            settings = workflow.yaml.safe_load(config.read_text())
+            settings["dataset"]["root"] = "datasets/other"
+            config.write_text(workflow.yaml.safe_dump(settings))
+            with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
+                workflow.validate_training_config(config_path=config)
+
     def test_plan_cli_snapshots_without_cloud_calls(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -106,7 +120,7 @@ class PlanCoreTest(unittest.TestCase):
             config = self._config_copy(root)
             calls = []
 
-            def fake_preflight(journal):
+            def fake_preflight(journal, *, config):
                 calls.append("preflight")
 
             def fake_provision(*, journal, state, directory, commit, save, branch):
@@ -118,7 +132,7 @@ class PlanCoreTest(unittest.TestCase):
                 save()
                 return state["run"]
 
-            def fake_setup(*, journal, state, config_path, commit, save, branch):
+            def fake_setup(*, journal, state, config_path, config_sha256, commit, save, branch):
                 calls.append("setup")
                 state["status"] = "ready_to_launch"
                 save()
@@ -173,14 +187,14 @@ class PlanCoreTest(unittest.TestCase):
             config = self._config_copy(root)
             calls = []
 
-            def fake_preflight(journal):
+            def fake_preflight(journal, *, config):
                 calls.append("preflight")
 
             def fake_provision(*, journal, state, directory, commit, save, branch):
                 calls.append("provision")
                 return self._fake_provision_state(state=state, save=save)
 
-            def fake_setup(*, journal, state, config_path, commit, save, branch):
+            def fake_setup(*, journal, state, config_path, config_sha256, commit, save, branch):
                 calls.append("setup")
                 raise error
 
@@ -210,13 +224,13 @@ class PlanCoreTest(unittest.TestCase):
             root = Path(temp)
             config = self._config_copy(root)
 
-            def fake_preflight(journal):
+            def fake_preflight(journal, *, config):
                 pass
 
             def fake_provision(*, journal, state, directory, commit, save, branch):
                 return self._fake_provision_state(state=state, save=save)
 
-            def fake_setup(*, journal, state, config_path, commit, save, branch):
+            def fake_setup(*, journal, state, config_path, config_sha256, commit, save, branch):
                 state["status"] = "ready_to_launch"
                 save()
 
@@ -331,15 +345,58 @@ class ProvisioningUnitTest(unittest.TestCase):
                 provision._wait_for_created_instance(
                     journal=journal, attempt={"label": "nano-pi0-train-abc"}, identity=99)
 
-    def test_dataset_manifest_hashes_files(self):
+    def test_dataset_manifest_hashes_only_configured_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "nested").mkdir()
             (root / "a.hdf5").write_bytes(b"abc")
+            (root / "unused.hdf5").write_bytes(b"unused")
             (root / "nested" / "b.txt").write_text("hello")
-            manifest = setup_run.dataset_manifest(root)
-            self.assertEqual(set(manifest["files"]), {"a.hdf5", "nested/b.txt"})
+            manifest = setup_run.dataset_manifest(
+                {"first": root / "a.hdf5"}, local_root=root)
+            self.assertEqual(set(manifest["files"]), {"a.hdf5"})
             self.assertEqual(manifest["files"]["a.hdf5"]["bytes"], 3)
+
+    def test_dataset_transfer_limits_upload_and_download_to_configured_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            configured_file = root / "a_demo.hdf5"
+            configured_file.write_bytes(b"abc")
+            (root / "unused_demo.hdf5").write_bytes(b"unused")
+            configured = {"first": configured_file}
+
+            manifest = setup_run.dataset_manifest(configured, local_root=root)
+            journal = mock.Mock()
+            journal.directory = base
+            setup_run.upload_dataset(
+                journal=journal,
+                local_root=root,
+                manifest=manifest,
+                manifest_path=base / "manifest.json",
+            )
+            sync_args = journal.run.call_args_list[0].kwargs["args"]
+            self.assertIn("a_demo.hdf5", sync_args)
+            self.assertNotIn("unused_demo.hdf5", sync_args)
+
+            journal = mock.Mock()
+            journal.directory = base
+            run = {
+                "run_dir": str(base),
+                "host": "h",
+                "port": 22,
+                "known_hosts": str(base / "known_hosts"),
+            }
+            config = {"dataset": {"root": "dataset", "tasks": ["first"]}}
+            with mock.patch.object(setup_run, "REPO", base), \
+                    mock.patch.object(setup_run, "DATASET_PATH", "dataset"), \
+                    mock.patch.object(setup_run, "dataset_paths", return_value=configured):
+                setup_run.prepare_dataset(
+                    journal=journal, run=run, directory=base, config=config)
+            download_script = journal.run.call_args_list[3].kwargs["input_text"]
+            self.assertIn("a_demo.hdf5", download_script)
+            self.assertNotIn("unused_demo.hdf5", download_script)
 
     def test_backup_waits_for_checkpoint_and_tensorboard_before_discovery(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -380,8 +437,9 @@ class ProvisioningUnitTest(unittest.TestCase):
         with mock.patch.object(provision.shutil, "which", return_value="/bin/tool"), \
                 mock.patch.object(provision, "instances", return_value=[]), \
                 mock.patch.object(provision, "verify_s3_access") as verify_mock:
+            config = {"dataset": {"root": provision.DATASET_PATH, "tasks": ["pick_up_bowl"]}}
             with self.assertRaisesRegex(workflow_common.Blocked, "does not exist"):
-                provision.local_preflight(journal)
+                provision.local_preflight(journal, config=config)
             verify_mock.assert_not_called()
 
     def _run_cleanup_probe(self, *, verified: str, override: str, label: str = 'test') -> str:
@@ -528,6 +586,28 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
             subprocess.run(["bash", "-c", fallback], check=True)
             self.assertIn("failed launch driver", (root / "failed").read_text())
 
+    def test_local_dataset_preflight_rejects_missing_task_and_root(self):
+        missing = {"dataset": {"root": provision.DATASET_PATH, "tasks": ["missing_task_123"]}}
+        with self.assertRaisesRegex(workflow_common.Blocked, "missing_task_123"):
+            provision.validate_local_dataset(missing)
+        wrong_root = {"dataset": {"root": "datasets/other", "tasks": ["task"]}}
+        with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
+            provision.validate_local_dataset(wrong_root)
+
+    def test_setup_rejects_modified_snapshot_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "train.yaml"
+            config.write_text((PROJECT / "configs/train.yaml").read_text())
+            with self.assertRaisesRegex(workflow_common.Blocked, "snapshot digest"):
+                setup_run.setup(
+                    journal=mock.Mock(),
+                    state={},
+                    config_path=config,
+                    config_sha256="0" * 64,
+                    commit="a" * 40,
+                    save=mock.Mock(),
+                    branch="main")
+
     def test_presign_has_expected_host_and_signature(self):
         url = s3_presign.presign(
             method="PUT", bucket="nano-pi0", key="runs/.netgate/test", region="ap-south-1",
@@ -536,6 +616,130 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
             "https://nano-pi0.s3.ap-south-1.amazonaws.com/runs/.netgate/test?"))
         self.assertIn("X-Amz-Algorithm=AWS4-HMAC-SHA256", url)
         self.assertIn("X-Amz-Signature=", url)
+
+
+class DatasetVerificationTests(unittest.TestCase):
+    def _write_task(self, *, path: Path, lengths=(2,), action_dim=7):
+        with h5py.File(path, "w") as file:
+            data = file.create_group("data")
+            data.attrs["problem_info"] = json.dumps({"language_instruction": "test"})
+            for index, length in enumerate(lengths):
+                demo = data.create_group(f"demo_{index}")
+                demo["actions"] = np.zeros((length + 1, action_dim), dtype=np.float32)
+                demo["robot_states"] = np.zeros((length + 1, 9), dtype=np.float32)
+                obs = demo.create_group("obs")
+                for key in ("agentview_rgb", "eye_in_hand_rgb"):
+                    obs[key] = np.zeros((length + 1, 4, 4, 3), dtype=np.uint8)
+
+    def _write_config(self, *, path: Path, root: Path, tasks: list[str], H: int = 17) -> Path:
+        settings = yaml.safe_load((PROJECT / "configs/train.yaml").read_text())
+        settings["dataset"] = {"root": str(root), "tasks": tasks}
+        settings["model"]["action_chunk_size"] = H
+        path.write_text(yaml.safe_dump(settings))
+        return path
+
+    def _write_manifest(
+            self, *, path: Path, root: Path, overrides: dict[str, dict] | None = None) -> Path:
+        files = {}
+        for item in sorted(root.rglob("*")):
+            if not item.is_file():
+                continue
+            relative = item.relative_to(root).as_posix()
+            entry = {"bytes": item.stat().st_size, "sha256": verify_dataset.file_sha256(item)}
+            entry.update((overrides or {}).get(relative, {}))
+            files[relative] = entry
+        path.write_text(json.dumps({"root": str(root), "files": files}))
+        return path
+
+    def test_verify_transfer_uses_selected_config_and_manifest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            self._write_task(path=root / "first_demo.hdf5", lengths=(2, 1))
+            self._write_task(path=root / "second_demo.hdf5", lengths=(3,))
+            config = self._write_config(
+                path=base / "train.yaml", root=root, tasks=["first", "second"], H=17)
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            summary = verify_dataset.verify_transfer(
+                config_path=config, manifest_path=manifest, dataset_root=root)
+            self.assertEqual(summary["files"], 2)
+            self.assertEqual(summary["tasks"], 2)
+            self.assertEqual(summary["action_chunk_size"], 17)
+            self.assertEqual(summary["per_task"], {"first": 3, "second": 3})
+            self.assertEqual(summary["samples"], 6)
+
+    def test_verify_transfer_rejects_unlisted_configured_task(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            self._write_task(path=root / "first_demo.hdf5")
+            config = self._write_config(
+                path=base / "train.yaml", root=root, tasks=["first", "missing"])
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            with self.assertRaisesRegex(ValueError, "absent from dataset manifest"):
+                verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
+
+    def test_verify_transfer_rejects_missing_size_checksum_and_schema(self):
+        cases = (
+            ("bytes", {"bytes": 1}, "size mismatch"),
+            ("sha256", {"sha256": "0" * 64}, "SHA-256 mismatch"),
+        )
+        for field, override, message in cases:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                root = base / "dataset"
+                root.mkdir()
+                self._write_task(path=root / "first_demo.hdf5")
+                config = self._write_config(
+                    path=base / "train.yaml", root=root, tasks=["first"])
+                manifest = self._write_manifest(
+                    path=base / "manifest.json", root=root,
+                    overrides={"first_demo.hdf5": override})
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_dataset.verify_transfer(
+                        config_path=config, manifest_path=manifest, dataset_root=root)
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            self._write_task(path=root / "first_demo.hdf5", action_dim=6)
+            config = self._write_config(path=base / "train.yaml", root=root, tasks=["first"])
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            with self.assertRaisesRegex(ValueError, "7-dim actions"):
+                verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
+
+    def test_verify_transfer_rejects_manifest_root_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            self._write_task(path=root / "first_demo.hdf5")
+            config = self._write_config(path=base / "train.yaml", root=root, tasks=["first"])
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            data = json.loads(manifest.read_text())
+            data["root"] = str(base / "other")
+            manifest.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "manifest root"):
+                verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            task = root / "first_demo.hdf5"
+            self._write_task(path=task, lengths=(2,))
+            config = self._write_config(path=base / "train.yaml", root=root, tasks=["first"])
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            task.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "Missing dataset file"):
+                verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ import uuid
 import yaml
 
 from workflow_common import (
-    BUCKET, CHECKPOINT_BASE, DEFAULT_BRANCH, REPO, RUNS_BASE, Blocked, Journal,
+    BUCKET, CHECKPOINT_BASE, DATASET_PATH, DEFAULT_BRANCH, REPO, RUNS_BASE, Blocked, Journal,
     atomic_write, atomic_write_bytes, digest, git_preflight, lock, now, validate_branch, write_json,
 )
 from provision import cleanup_unlaunched, local_preflight, provision
@@ -72,6 +72,10 @@ def validate_training_config(*, config_path: Path) -> dict:
         raise Blocked("Vast runs require checkpoint.enabled: true")
     if not config["tensorboard"]["enabled"]:
         raise Blocked("Vast runs require tensorboard.enabled: true")
+    if config["dataset"]["root"] != DATASET_PATH:
+        raise Blocked(
+            f"Vast runs transfer only {DATASET_PATH}; dataset.root is {config['dataset']['root']!r}"
+        )
     for label, value in (
         ("checkpoint.save_dir", config["checkpoint"]["save_dir"]),
         ("tensorboard.log_dir", config["tensorboard"]["log_dir"]),
@@ -86,7 +90,7 @@ def validate_training_config(*, config_path: Path) -> dict:
 
 
 def create_iteration(*, directory: Path, source: Path, journal: Journal,
-                     expected_commit: str | None, branch: str) -> tuple[dict, dict]:
+                     expected_commit: str | None, branch: str) -> tuple[dict, dict, dict]:
     commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
     snapshot = directory / "inputs" / f"000-{source.name}"
     atomic_write_bytes(path=snapshot, content=source.read_bytes())
@@ -106,7 +110,7 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
     journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
                   config_steps=config["num_steps"])
-    return manifest, state
+    return manifest, state, config
 
 
 def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
@@ -175,8 +179,8 @@ def main(*, argv: list[str] | None = None) -> int:
             try:
                 journal.progress(text=f"Iteration: {directory.name}\nLogs: {directory}")
                 journal.set_stage(text="Git preflight and immutable config snapshot")
-                manifest, state = create_iteration(directory=directory, source=source, journal=journal,
-                                                   expected_commit=args.expected_commit, branch=branch)
+                manifest, state, config = create_iteration(directory=directory, source=source, journal=journal,
+                                                           expected_commit=args.expected_commit, branch=branch)
                 save_state(directory=directory, manifest=manifest, state=state, journal=journal)
                 journal.event(kind="driver_started", pid=os.getpid(), plan=args.plan)
                 if args.plan:
@@ -188,7 +192,7 @@ def main(*, argv: list[str] | None = None) -> int:
                 # Serialize the prior-run check and all fresh rental requests across configs.
                 locks.enter_context(lock(ROOT.parent / "provision.lock"))
                 journal.set_stage(text="Local preflight and S3 bucket")
-                local_preflight(journal)
+                local_preflight(journal, config=config)
                 check_previous(root=ROOT, journal=journal)
                 supervisor = start_supervisor(journal)
                 journal.supervisor = supervisor
@@ -203,6 +207,7 @@ def main(*, argv: list[str] | None = None) -> int:
                 config_path = directory / manifest["config"]
                 journal.set_stage(text="Remote setup, dataset, and VLM verification")
                 setup(journal=journal, state=state, config_path=config_path,
+                      config_sha256=manifest["config_sha256"],
                       commit=manifest["git_commit"], branch=manifest["git_branch"],
                       save=lambda: save_state(directory=directory, manifest=manifest, state=state,
                                               journal=journal))

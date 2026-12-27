@@ -162,6 +162,38 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
+def expired_offer_responses(offer_id: int) -> list[dict]:
+    """Vast's 410/3907 rejection, with documented and observed spacing only."""
+    # https://docs.vast.ai/api-reference/openapi/yaml/create_instance.yaml
+    return [
+        {"success": False, "error": "no_such_ask",
+         "msg": f"error 410/3907: no_such_ask{gap}Instance type {offer_id} is no longer available.",
+         "ask_id": offer_id}
+        for gap in (" ", "  ")
+    ]
+
+
+def verified_rejection(receipt: dict) -> bool:
+    """Accept explicit rejections or prove an expired ask from its saved response digest."""
+    if {"instance_id", "new_contract", "contract_id", "instance", "contract", "id"} & receipt.keys():
+        return False
+    if receipt.get("outcome") == "rejected":
+        return True
+    offer_id = receipt.get("offer_id")
+    if (type(offer_id) is not int or offer_id <= 0
+            or receipt.get("outcome") != "unknown" or receipt.get("reason") != "http_error"
+            or receipt.get("http_status") != 410 or receipt.get("provider_error_http_code") != 410
+            or receipt.get("provider_error_id") != 3907):
+        return False
+    # Numeric diagnostics alone cannot rule out extra fields or a different ask.
+    for response in expired_offer_responses(offer_id):
+        body = json.dumps(response, separators=(",", ":")).encode()
+        if (receipt.get("response_bytes") == len(body)
+                and receipt.get("response_sha256") == hashlib.sha256(body).hexdigest()):
+            return True
+    return False
+
+
 def unavailable_offer_rejection(*, status: int, response: dict, offer_id: int | None) -> bool:
     """Accept only Vast's documented no_such_ask envelope for this requested ask.
 
@@ -173,8 +205,12 @@ def unavailable_offer_rejection(*, status: int, response: dict, offer_id: int | 
     in iteration 20261013T125627Z-d77828791c1b. No other whitespace is normalized.
     https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/create_instance.yaml
     """
-    if (type(status) is not int or status != 400
-            or type(offer_id) is not int or offer_id <= 0
+    if type(status) is not int or type(offer_id) is not int or offer_id <= 0:
+        return False
+    if status == 410:
+        return (response.get("success") is False and type(response.get("ask_id")) is int
+                and response in expired_offer_responses(offer_id))
+    if (status != 400
             or not {"success", "error", "msg"} <= response.keys()
             or not response.keys() <= {"success", "error", "msg", "ask_id"}
             or response["success"] is not False

@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / '.agents/commands/vast-train/scr
 sys.path.insert(0, str(SCRIPTS))
 
 import control
+import create_request
 import provision
 import supervisor
 import training_control
@@ -111,6 +112,46 @@ esac
             self.receipt.unlink()
             with self.assertRaises(Blocked):
                 control.operate(action='recover', directory=self.directory)
+
+    def test_expired_offer_requires_exact_rejection(self):
+        """Only the documented and observed messages for this ask prove rejection."""
+        response = {'success': False, 'error': 'no_such_ask', 'ask_id': 7,
+                    'msg': 'error 410/3907: no_such_ask Instance type 7 is no longer available.'}
+
+        def outcome(*, status=410, **changes):
+            body = json.dumps({**response, **changes}).encode()
+            return create_request.classify_response(status=status, body=body, offer_id=7)['outcome']
+
+        self.assertEqual(outcome(), 'rejected')
+        self.assertEqual(outcome(msg=response['msg'].replace(' Instance', '  Instance')), 'rejected')
+        for changes in ({'status': 500}, {'ask_id': 8}, {'ask_id': 7.0}, {'success': 0},
+                        {'error': 'invalid_args'}, {'msg': response['msg'] + '!'}, {'new_contract': 42}):
+            self.assertEqual(outcome(**changes), 'unknown')
+
+    def test_saved_expired_offer_requires_digest_and_inventory(self):
+        """Reconcile the observed 141-byte rejection without authorizing a destroy."""
+        self.attempt.pop('instance_id')
+        self.attempt.update(status='create_requested', offer={'id': 65600960})
+        receipt = {'label': self.label, 'offer_id': 65600960, 'outcome': 'unknown', 'reason': 'http_error',
+                   'http_status': 410, 'provider_error_http_code': 410, 'provider_error_id': 3907,
+                   'response_bytes': 141,
+                   'response_sha256': 'afc553ca217e715707dad52b0b6159057e83dcd44c02f2bdc705be070258cd2f'}
+        with mock.patch.object(supervisor, 'cleanup_unlaunched') as cleanup, \
+                mock.patch.object(supervisor, 'instances', return_value=[]) as inventory:
+            for changes in ({'response_sha256': '0' * 64}, {'instance_id': 42}, {'http_status': 400},
+                            {'offer_id': 7}, {'outcome': 'rejected', 'new_contract': 42}):
+                write_json(path=self.receipt, value={**receipt, **changes})
+                with self.assertRaises(Blocked):
+                    supervisor.reconcile(directory=self.directory, state=self.state, journal=self.journal)
+            inventory.assert_not_called()
+            write_json(path=self.receipt, value=receipt)
+            inventory.return_value = [{'label': self.label, 'id': 42}]
+            with self.assertRaisesRegex(Blocked, 'conflicts'):
+                supervisor.reconcile(directory=self.directory, state=self.state, journal=self.journal)
+            inventory.return_value = []
+            supervisor.reconcile(directory=self.directory, state=self.state, journal=self.journal)
+            self.assertEqual(self.state['failure_cleanup'], 'creation_rejected')
+            cleanup.assert_not_called()
 
     def test_inventory_mismatch_blocks_fresh_run(self):
         journal = Journal(directory=self.root / 'different/run')

@@ -19,6 +19,8 @@ def parse_args(*, argv: list[str] | None = None):
     """Parse command-line arguments for one rollout episode."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True, help="path to the trained checkpoint")
+    parser.add_argument("--task",
+                        help="task name from the checkpoint config (default: the first configured task)")
     parser.add_argument("--demo-file", type=Path,
                         help="override the LIBERO task HDF5 file stored in the checkpoint config")
     parser.add_argument("--episode", default="demo_0", help="HDF5 episode name (default: demo_0)")
@@ -38,8 +40,12 @@ def main():
     if not torch.cuda.is_available():
         raise ValueError("CUDA is not available")
     policy = load_policy(ckpt_path=args.checkpoint, device=torch.device("cuda"))
+    task_files = policy["task_files"]
+    task = args.task or next(iter(task_files))
+    if task not in task_files:
+        raise ValueError(f"Unknown task {task!r}; checkpoint tasks: {', '.join(task_files)}")
     with open_episode(
-        demo_file=args.demo_file or policy["demo_file"],
+        demo_file=args.demo_file or task_files[task],
         episode_name=args.episode,
         libero_checkout=args.libero_checkout,
     ) as (env, instruction, observation):

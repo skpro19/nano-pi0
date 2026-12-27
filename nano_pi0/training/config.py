@@ -67,25 +67,29 @@ def load_config(*, path=CONFIG_PATH):
     return config
 
 
-def dataset_path(settings) -> Path:
-    """Build the single task's demo path without requiring local dataset files."""
+def dataset_paths(settings) -> dict[str, Path]:
+    """Map every configured task to its demo path without requiring local dataset files."""
     root = settings["root"]
     if not isinstance(root, str) or not root.strip():
         raise ValueError("dataset.root must be a non-empty string")
     tasks = settings["tasks"]
-    if not isinstance(tasks, list) or len(tasks) != 1:
-        raise ValueError("dataset.tasks must be a list containing exactly one task")
-    task = tasks[0]
-    if not isinstance(task, str) or not task.strip() or any(char in task for char in "/\\.:"):
-        raise ValueError("dataset.tasks must contain a non-empty task name without a path or extension")
-    return PROJECT_ROOT / root / f"{task}_demo.hdf5"
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("dataset.tasks must be a non-empty list of task names")
+    paths = {}
+    for task in tasks:
+        if not isinstance(task, str) or not task.strip() or any(char in task for char in "/\\.:"):
+            raise ValueError("dataset.tasks must contain non-empty task names without a path or extension")
+        if task in paths:
+            raise ValueError(f"dataset.tasks contains duplicate task name: {task}")
+        paths[task] = PROJECT_ROOT / root / f"{task}_demo.hdf5"
+    return paths
 
 
 def validate_policy_config(config):
     """Require explicit model and dataset settings in both YAML and checkpoints."""
     _require_keys(mapping=config, keys=("model", "dataset"), scope="policy config")
     _require_keys(mapping=config["dataset"], keys=DATASET_KEYS, scope="dataset")
-    dataset_path(config["dataset"])
+    dataset_paths(config["dataset"])
     _require_keys(mapping=config["model"], keys=MODEL_KEYS, scope="model")
     chunk_size = config["model"]["action_chunk_size"]
     if type(chunk_size) is not int or chunk_size < 1:

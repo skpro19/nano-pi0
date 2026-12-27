@@ -17,8 +17,10 @@ from scripts.train import run_training
 class TinyEpisodes:
     """Expose enough observations to exercise real splitting, batching and normalization."""
 
-    def __init__(self, *, H=1, hdf5_file=None):
+    def __init__(self, *, H=1, task_files=None):
+        self.task_files = task_files
         self.episode = [f"demo_{i // 3}" for i in range(9)]
+        self.episode_key = [("pick", episode) for episode in self.episode]
         self.instructions = "test"
         self.H = H
         self.actions_padded = torch.arange(18).float().reshape(9, 2)

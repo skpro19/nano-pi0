@@ -28,9 +28,8 @@ def _evaluation_mode(model):
 
 def evaluate_rollouts(*, model, normalizer, device, subset, settings):
     """Cycle over validation demos with a repeatable, distinct seed per trial."""
-    # Episode names repeat across tasks, so open the validation subset's own file.
-    demo_file = subset.dataset.hdf5_file
-    episodes = list(dict.fromkeys(subset.dataset.episode[i] for i in subset.indices))
+    # Episode names repeat across tasks, so each trial opens its own task's file.
+    episodes = list(dict.fromkeys(subset.dataset.episode_key[i] for i in subset.indices))
     lengths = []
     successes = []
     with _evaluation_mode(model):
@@ -45,7 +44,8 @@ def evaluate_rollouts(*, model, normalizer, device, subset, settings):
             seed = (settings["seed"] + trial) % (2**32)
             random.seed(seed)
             np.random.seed(seed)
-            episode = episodes[trial % len(episodes)]
+            task, episode = episodes[trial % len(episodes)]
+            demo_file = subset.dataset.task_files[task]
             with open_episode(demo_file=demo_file, episode_name=episode) as (env, instruction, obs):
                 torch.manual_seed(seed)
                 success, steps, _ = run_episode(

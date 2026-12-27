@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 
 from nano_pi0.normalizer import Normalizer
 from nano_pi0.training.checkpoint import read_checkpoint
-from nano_pi0.training.config import dataset_path
+from nano_pi0.training.config import dataset_paths
 from nano_pi0.constants import ACTION_DIM, CAMERA_OBS_KEYS
 from nano_pi0.dataset import LiberoSpatialDataset
 
@@ -47,7 +47,7 @@ def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda"))
     
     return {
         "model": model,
-        "demo_file": dataset_path(ckpt["config"]["dataset"]),
+        "task_files": dataset_paths(ckpt["config"]["dataset"]),
         "normalizer": normalizer,
         "device": device
     }
@@ -137,7 +137,10 @@ if __name__ == "__main__":
     # model = policy["model"]
     # normalizer = policy["normalizer"]
 
-    dataset = LiberoSpatialDataset(H=policy["model"].action_chunk_size, hdf5_file=policy["demo_file"])
+    dataset = LiberoSpatialDataset(
+        H=policy["model"].action_chunk_size,
+        task_files=policy["task_files"],
+    )
     dataloader = DataLoader(dataset, batch_size=10, shuffle=True)
 
     batch_0 = next(iter(dataloader))

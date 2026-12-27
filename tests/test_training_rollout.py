@@ -18,7 +18,10 @@ class RolloutTests(unittest.TestCase):
         """Repeat validation states, not frames, without advancing training RNGs."""
         model = torch.nn.Identity()
         subset = SimpleNamespace(
-            dataset=SimpleNamespace(episode=["train", "a", "a", "b"], hdf5_file="pick_demo.hdf5"),
+            dataset=SimpleNamespace(
+                episode_key=[("pick", "train"), ("pick", "a"), ("pick", "a"), ("pick", "b")],
+                task_files={"pick": "pick_demo.hdf5"},
+            ),
             indices=[1, 2, 3],
         )
         normalizer = Normalizer(
@@ -60,3 +63,39 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(random.getstate(), python_state)
         np.testing.assert_equal(np.random.get_state(), numpy_state)
         self.assertTrue(torch.equal(torch.get_rng_state(), torch_state))
+
+    def test_tasks_open_their_own_demo_file(self):
+        """Repeated demo names must resolve to the HDF5 file of their own task."""
+        subset = SimpleNamespace(
+            dataset=SimpleNamespace(
+                episode_key=[("first", "demo_0"), ("second", "demo_0")],
+                task_files={"first": "first_demo.hdf5", "second": "second_demo.hdf5"},
+            ),
+            indices=[0, 1],
+        )
+        normalizer = Normalizer(
+            actions_mean=torch.zeros(7), actions_std=torch.ones(7),
+            robot_states_mean=torch.zeros(9), robot_states_std=torch.ones(9),
+        )
+        opened = []
+
+        def open_episode(*, demo_file, episode_name):
+            opened.append((demo_file, episode_name))
+            return nullcontext((demo_file, "task", {}))
+
+        def run_episode(*, env, **kwargs):
+            return (True, 1, "success")
+
+        simulator = SimpleNamespace(open_episode=open_episode, run_episode=run_episode)
+        with patch.dict("sys.modules", {"nano_pi0.rollout": simulator}):
+            evaluate_rollouts(
+                model=torch.nn.Identity(),
+                normalizer=normalizer,
+                device="cpu",
+                subset=subset,
+                settings=dict(num_episodes=4, seed=0, execute_action_steps=1, max_env_steps=1),
+            )
+        self.assertEqual(
+            opened,
+            [("first_demo.hdf5", "demo_0"), ("second_demo.hdf5", "demo_0")] * 2,
+        )

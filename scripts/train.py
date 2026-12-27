@@ -42,7 +42,6 @@ def run_training(*, config, device):
     run = CheckpointRun(
         config=config,
         model=model,
-        optimizer=optimizer,
         normalizer=normalizer,
         train_loader=train_loader,
         val_loader=val_loader,

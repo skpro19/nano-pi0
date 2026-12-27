@@ -155,14 +155,18 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 5)
 
     def test_reject_old_checkpoint(self):
-        """Reject even a fully populated v6 checkpoint before constructing the policy."""
+        """Reject even a fully populated v7 checkpoint before constructing the policy."""
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 7)
-        for key in ("rng_state", "batches_in_epoch", "epoch_start_generators"):
+        self.assertEqual(state["format_version"], 8)
+        for key in (
+            "rng_state", "batches_in_epoch", "epoch_start_generators",
+            "optimizer", "optimizer_type",
+        ):
             self.assertNotIn(key, state)
-        state["format_version"] = 6
+        self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
+        state["format_version"] = 7
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
@@ -170,14 +174,26 @@ class CheckpointTests(unittest.TestCase):
             policy.assert_not_called()
 
     def test_missing_policy_settings(self):
-        """Never substitute defaults for missing v7 model or dataset settings."""
+        """Never substitute defaults for missing v8 model or dataset settings."""
         path = self.root / "incomplete.pt"
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 7, "config": config}, path)
+            torch.save({"format_version": 8, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
+
+    def test_inference_rejects_mismatched_model_identity(self):
+        """Inference refuses a checkpoint trained for a different model identity."""
+        self.config["tensorboard"]["enabled"] = False
+        self.train(num_steps=1)
+        path = self.latest()
+        state = torch.load(path, weights_only=True)
+        state["model_identity"]["vlm_id"] = "other"
+        torch.save(state, path)
+        with patch("nano_pi0.inference.NanoPi0", TinyPolicy):
+            with self.assertRaisesRegex(ValueError, "model_identity"):
+                load_policy(ckpt_path=path, device=torch.device("cpu"))
 
     def test_missing_checkpoint_payload_is_rejected_before_model_allocation(self):
         """Inference checks required payload keys before instantiating the policy."""

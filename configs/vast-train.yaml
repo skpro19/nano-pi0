@@ -13,6 +13,8 @@ dataset:
   tasks:
     - pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
     - pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate
 
 model:
   action_chunk_size: 50

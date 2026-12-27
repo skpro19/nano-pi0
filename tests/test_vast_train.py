@@ -186,6 +186,7 @@ class PlanCoreTest(unittest.TestCase):
 
             def fake_cleanup(*, journal, state, save):
                 calls.append("cleanup")
+                state['attempts'][-1]['status'] = 'removed'
                 state["failure_cleanup"] = "removed_and_verified"
                 save()
                 return "removed_and_verified"
@@ -383,15 +384,23 @@ class ProvisioningUnitTest(unittest.TestCase):
                 provision.local_preflight(journal)
             verify_mock.assert_not_called()
 
-    def _run_cleanup_probe(self, *, verified: str, override: str) -> str:
+    def _run_cleanup_probe(self, *, verified: str, override: str, label: str = 'test') -> str:
         script = (SCRIPTS / "local-watcher.sh").read_text()
         start = script.index("cleanup() {")
         end = script.index("\nwrite_report() {", start)
         cleanup = script[start:end]
+        status = script[script.index('instance_status() {'):script.index('probe() {')]
         harness = f"""
 log() {{ :; }}
-instance_status() {{ echo absent; }}
-timeout() {{ echo destroy-called; return 0; }}
+{status}
+timeout() {{
+  if [[ $* == *'show instances'* ]]; then
+    if [[ $removed == yes ]]; then echo '[]'; else echo '[{{"id":123,"label":"{label}"}}]'; fi
+  else
+    removed=yes
+    echo destroy-called
+  fi
+}}
 {cleanup}
 OUTCOME=success
 SUCCESS_BACKUP_VERIFIED={verified}
@@ -415,6 +424,11 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
         output = self._run_cleanup_probe(verified="no", override="no")
         self.assertIn("STATUS=refused_verification_failed", output)
         self.assertNotIn("destroy-called", output)
+
+    def test_watcher_rejects_mismatched_rental_label(self):
+        output = self._run_cleanup_probe(verified='yes', override='no', label='other')
+        self.assertIn('STATUS=refused_identity_unverified', output)
+        self.assertNotIn('destroy-called', output)
 
     def test_watcher_allows_cleanup_after_verified_backup(self):
         output = self._run_cleanup_probe(verified="yes", override="no")

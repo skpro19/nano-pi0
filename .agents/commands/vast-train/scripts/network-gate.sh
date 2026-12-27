@@ -101,14 +101,23 @@ declare -a connect_samples=()
 declare -a tls_samples=()
 declare -a first_byte_samples=()
 declare -a latency_samples=()
+slow_puts=0
 
 for attempt in $(seq 1 "$LATENCY_MAX_ATTEMPTS"); do
+  # No remaining combination of successful requests can fill this sample set.
+  if (( ${#latency_samples[@]} + LATENCY_MAX_ATTEMPTS - attempt + 1 < LATENCY_SAMPLES )); then
+    break
+  fi
   metrics=$(s3_request '%{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}' \
     --upload-file "$TEST_FILE" --connect-timeout 10 --max-time 20 "$S3_PRESIGNED_PUT") || {
       echo "Attempt ${attempt}: request failed"
       continue
     }
 
+  if ! [[ $metrics =~ ^[0-9]+(\.[0-9]+)?(\ [0-9]+(\.[0-9]+)?){3}$ ]]; then
+    echo "Attempt ${attempt}: invalid latency metrics"
+    continue
+  fi
   read -r connect_seconds tls_seconds first_byte_seconds total_seconds <<< "$metrics"
   connect_ms=$(awk -v value="$connect_seconds" 'BEGIN { printf "%.0f", value * 1000 }')
   tls_ms=$(awk -v value="$tls_seconds" 'BEGIN { printf "%.0f", value * 1000 }')
@@ -121,6 +130,14 @@ for attempt in $(seq 1 "$LATENCY_MAX_ATTEMPTS"); do
   latency_samples+=("$total_ms")
   echo "Attempt ${attempt}: connect=${connect_ms}ms tls=${tls_ms}ms first-byte=${first_byte_ms}ms total=${total_ms}ms"
 
+  # The upper median (index n/2) cannot pass once ceil(n/2) PUTs are slow.
+  if (( total_ms > LATENCY_MAX_MS )); then
+    ((slow_puts += 1))
+    if (( slow_puts >= (LATENCY_SAMPLES + 1) / 2 )); then
+      echo "REJECTED: ${slow_puts} S3 PUTs above ${LATENCY_MAX_MS}ms; latency median cannot pass"
+      exit 1
+    fi
+  fi
   if [ "${#latency_samples[@]}" -ge "$LATENCY_SAMPLES" ]; then
     break
   fi
@@ -152,17 +169,33 @@ dd if=/dev/zero bs=1M count="$UPLOAD_SIZE_MB" of="$TEST_FILE" 2>/dev/null || {
 }
 
 declare -a upload_samples=()
+slow_uploads=0
 for attempt in $(seq 1 "$UPLOAD_MAX_ATTEMPTS"); do
+  if (( ${#upload_samples[@]} + UPLOAD_MAX_ATTEMPTS - attempt + 1 < UPLOAD_SAMPLES )); then
+    break
+  fi
   upload_bps=$(s3_request '%{speed_upload}' --upload-file "$TEST_FILE" \
     --connect-timeout 10 --max-time 60 "$S3_PRESIGNED_PUT") || {
       echo "Attempt ${attempt}: upload failed"
       continue
     }
 
+  if ! [[ $upload_bps =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Attempt ${attempt}: invalid upload metrics"
+    continue
+  fi
   upload_kbps=$(awk -v value="$upload_bps" 'BEGIN { printf "%.0f", value / 1024 }')
   upload_samples+=("$upload_kbps")
   echo "Attempt ${attempt}: ${upload_kbps} KB/s"
 
+  # For a lower bound the upper median needs floor(n/2)+1 slow uploads to fail.
+  if (( upload_kbps < UPLOAD_MIN_KBPS )); then
+    ((slow_uploads += 1))
+    if (( slow_uploads > UPLOAD_SAMPLES / 2 )); then
+      echo "REJECTED: ${slow_uploads} uploads below ${UPLOAD_MIN_KBPS} KB/s; upload median cannot pass"
+      exit 1
+    fi
+  fi
   if [ "${#upload_samples[@]}" -ge "$UPLOAD_SAMPLES" ]; then
     break
   fi

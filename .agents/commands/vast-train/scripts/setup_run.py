@@ -14,41 +14,60 @@ import time
 import yaml
 
 from workflow_common import (
-    BUCKET, CHECKPOINT_BASE, DATASET_PATH, HELPERS, LIBERO_COMMIT, LIBERO_URL,
+    BUCKET, CHECKPOINT_BASE, DATASET_PATH, HEARTBEAT_SECONDS, HELPERS, LIBERO_COMMIT, LIBERO_URL,
     PROFILE, REGION, REPO, RUNS_BASE, Blocked, Journal, atomic_write, digest,
     load_hf_token, scp_args, ssh_args, write_env, write_json,
 )
 
 
-def dataset_manifest(local_root: Path) -> dict:
+def dataset_manifest(local_root: Path, *, journal: Journal | None = None) -> dict:
     """Build a deterministic size/SHA-256 manifest for every dataset file."""
     files = {}
-    for path in sorted(item for item in local_root.rglob("*") if item.is_file()):
+    paths = sorted(item for item in local_root.rglob("*") if item.is_file())
+    if journal:
+        journal.progress(text=f"Hashing {len(paths):,} local dataset files (SHA-256)")
+    next_update = time.monotonic() + HEARTBEAT_SECONDS
+    for path in paths:
         files[path.relative_to(local_root).as_posix()] = {
             "bytes": path.stat().st_size,
             "sha256": digest(path),
         }
+        if journal and time.monotonic() >= next_update:
+            journal.progress(text=f"Hashed {len(files):,}/{len(paths):,} dataset files")
+            next_update = time.monotonic() + HEARTBEAT_SECONDS
     if not files:
         raise Blocked(f"Dataset directory is empty: {local_root}")
+    if journal:
+        size = sum(entry["bytes"] for entry in files.values())
+        journal.progress(text=f"Dataset manifest ready: {len(files):,} files, {size / 2**30:.2f} GiB")
     return {"root": DATASET_PATH, "files": files}
 
 
-def upload_dataset(*, journal: Journal, local_root: Path, manifest: dict,
-                   manifest_path: Path) -> None:
+def upload_dataset(
+    *,
+    journal: Journal,
+    local_root: Path,
+    manifest: dict,
+    manifest_path: Path) -> None:
+    """Publish the manifest only after the dataset sync succeeds."""
     write_json(path=manifest_path, value=manifest)
     journal.run(args=["aws", "s3", "sync", str(local_root),
                       f"s3://{BUCKET}/{DATASET_PATH}/", "--profile", PROFILE,
                       "--region", REGION, "--only-show-errors"],
-                timeout=7200, log_path=journal.directory / "dataset-upload.log")
+                timeout=7200, log_path=journal.directory / "dataset-upload.log",
+                description="Sync local dataset to S3", console_output=False)
     journal.run(args=["aws", "s3", "cp", str(manifest_path),
                       f"s3://{BUCKET}/{DATASET_PATH}.manifest.json", "--profile", PROFILE,
                       "--region", REGION, "--only-show-errors"],
-                timeout=300, log_path=journal.directory / "dataset-upload.log")
+                timeout=300, log_path=journal.directory / "dataset-upload.log",
+                description="Upload dataset manifest to S3", console_output=False)
 
 
 def transfer_secrets(*, journal: Journal, run: dict) -> None:
+    """Transfer private credential files without recording their contents or command output."""
     exported = journal.run(args=["aws", "configure", "export-credentials", "--profile", PROFILE,
-                                 "--format", "env-no-export"], sensitive=True).stdout
+                                 "--format", "env-no-export"], sensitive=True,
+                           description="Export AWS credentials").stdout
     allowed = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"}
     values = {}
     for line in exported.splitlines():
@@ -62,7 +81,7 @@ def transfer_secrets(*, journal: Journal, run: dict) -> None:
     values.update(AWS_REGION=REGION, AWS_DEFAULT_REGION=REGION, S3_BUCKET=BUCKET)
     token = load_hf_token(journal)
 
-    def transfer(*, text: str, destination: str) -> None:
+    def transfer(*, text: str, destination: str, service: str) -> None:
         fd, name = tempfile.mkstemp(prefix="nano-pi0-secret-")
         os.close(fd)
         path = Path(name)
@@ -70,26 +89,28 @@ def transfer_secrets(*, journal: Journal, run: dict) -> None:
             path.write_text(text)
             path.chmod(0o600)
             journal.run(args=scp_args(run=run, source=path, destination=destination),
-                        timeout=120, sensitive=True)
-            journal.run(args=ssh_args(run=run, command=f"chmod 600 {shlex.quote(destination)}"))
+                        timeout=120, sensitive=True, description=f"Transfer {service} credentials")
+            journal.run(args=ssh_args(run=run, command=f"chmod 600 {shlex.quote(destination)}"),
+                        sensitive=True, description=f"Restrict {service} credential permissions")
         finally:
             path.unlink(missing_ok=True)
 
     transfer(text="".join(f"{key}={shlex.quote(str(value))}\n" for key, value in values.items()),
-             destination="/workspace/nano-pi0/.vast-train/s3-env.env")
+             destination="/workspace/nano-pi0/.vast-train/s3-env.env", service="AWS")
     transfer(text=f"HF_TOKEN={shlex.quote(token)}\n",
-             destination="/workspace/nano-pi0/.vast-train/hf.env")
+             destination="/workspace/nano-pi0/.vast-train/hf.env", service="Hugging Face")
 
 
 def prepare_dataset(*, journal: Journal, run: dict, directory: Path) -> None:
+    """Sync and independently verify the dataset without exposing AWS credentials to Python."""
     local_root = REPO / DATASET_PATH
-    manifest = dataset_manifest(local_root)
+    manifest = dataset_manifest(local_root, journal=journal)
     manifest_path = directory / "dataset-manifest.json"
     upload_dataset(journal=journal, local_root=local_root, manifest=manifest,
                    manifest_path=manifest_path)
     journal.run(args=scp_args(run=run, source=manifest_path,
                               destination="/workspace/nano-pi0/.vast-train/dataset-manifest.json"),
-                timeout=120)
+                timeout=120, description="Copy dataset manifest to instance")
     script = (
         "set -euo pipefail\n"
         "cd /workspace/nano-pi0\n"
@@ -99,15 +120,22 @@ def prepare_dataset(*, journal: Journal, run: dict, directory: Path) -> None:
         f"mkdir -p {shlex.quote(DATASET_PATH)}\n"
         "AWS_MAX_ATTEMPTS=10 AWS_RETRY_MODE=adaptive aws s3 sync "
         f"s3://{BUCKET}/{DATASET_PATH}/ {shlex.quote(DATASET_PATH)}/ --only-show-errors\n"
+    )
+    journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
+                timeout=7200, log_path=Path(run["run_dir"]) / "setup.log", sensitive=True,
+                description="Download dataset from S3 to instance")
+    script = (
         f"export DATASET_PATH={shlex.quote(DATASET_PATH)}\n"
         "export DATASET_MANIFEST=.vast-train/dataset-manifest.json\n"
         + (HELPERS / "verify-dataset.sh").read_text()
     )
     journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
-                timeout=7200, log_path=Path(run["run_dir"]) / "setup.log")
+                timeout=7200, log_path=Path(run["run_dir"]) / "setup.log",
+                description="Verify dataset sizes, SHA-256 checksums and schema")
 
 
 def verify_vlm(*, journal: Journal, run: dict, revision: str) -> None:
+    """Suppress authenticated download diagnostics, including signed model URLs."""
     script = (
         "set -euo pipefail\n"
         "cd /workspace/nano-pi0\n"
@@ -120,10 +148,12 @@ def verify_vlm(*, journal: Journal, run: dict, revision: str) -> None:
         f"--revision {shlex.quote(revision)}\n"
     )
     journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
-                timeout=1800, log_path=Path(run["run_dir"]) / "setup.log")
+                timeout=1800, log_path=Path(run["run_dir"]) / "setup.log", sensitive=True,
+                description="Download and verify pinned SmolVLM2 snapshot")
 
 
 def allocate_lease(*, journal: Journal, run: dict) -> dict:
+    """Reuse an existing instance lease or allocate local forwarding ports."""
     owner = f"nano-pi0-{run['instance_id']}"
     existing = []
     for path in Path("/tmp").glob("nano-pi0-local-wrapper-*.owner"):
@@ -140,7 +170,7 @@ def allocate_lease(*, journal: Journal, run: dict) -> dict:
                 "TB_SESSION": f"nano-pi0-tb-{index}", "TB_PORT": 6006 + index,
                 "LOCAL_OWNER_FILE": str(existing[0])}
     result = journal.run(args=["bash", str(HELPERS / "local-wrapper-lease.sh"), "allocate", owner],
-                         timeout=30)
+                         timeout=30, description="Allocate local forwarding ports")
     fields = result.stdout.splitlines()
     if len(fields) != 4 or not fields[0].isdigit() or not fields[3].isdigit():
         raise Blocked("Invalid local wrapper allocation")
@@ -149,8 +179,15 @@ def allocate_lease(*, journal: Journal, run: dict) -> dict:
             "LOCAL_OWNER_FILE": f"/tmp/nano-pi0-local-wrapper-{index}.owner"}
 
 
-def setup(*, journal: Journal, state: dict, config_path: Path,
-          commit: str, save: Callable[[], None], branch: str) -> None:
+def setup(
+    *,
+    journal: Journal,
+    state: dict,
+    config_path: Path,
+    commit: str,
+    save: Callable[[], None],
+    branch: str) -> None:
+    """Complete and verify remote prerequisites before allowing launch."""
     run = state["run"]
     run_dir = Path(run["run_dir"])
     config = yaml.safe_load(config_path.read_text())
@@ -164,10 +201,10 @@ def setup(*, journal: Journal, state: dict, config_path: Path,
         + (HELPERS / "remote-setup.sh").read_text()
     )
     journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
-                timeout=3600, log_path=log_path)
+                timeout=3600, log_path=log_path, description="Prepare remote repository and environment")
     journal.run(args=scp_args(run=run, source=config_path,
                               destination="/workspace/nano-pi0/.vast-train/train-config.yaml"),
-                timeout=120, log_path=log_path)
+                timeout=120, log_path=log_path, description="Copy training configuration")
     transfer_secrets(journal=journal, run=run)
     prepare_dataset(journal=journal, run=run, directory=journal.directory)
     verify_vlm(journal=journal, run=run, revision=config["vlm"]["revision"])
@@ -179,6 +216,7 @@ def setup(*, journal: Journal, state: dict, config_path: Path,
         "GIT_COMMIT": commit, "GIT_BRANCH": branch, "OFFER_ID": run["offer"]["id"],
         "MACHINE_ID": run["offer"]["machine_id"], "OFFER_DPH_TOTAL": run["offer"]["dph_total"],
         "ACTUAL_DPH_TOTAL": run["actual_price"], "CONFIG_SLUG": config_path.stem, "RUN_NAME": "",
+        "ITERATION_DIR": str(journal.directory),
         "RESOLVED_CONFIG": str(config_path), "DATASET_PATH": DATASET_PATH,
         "CHECKPOINT_EVERY": config["checkpoint"]["save_every_n_steps"],
         "STEPS": config["num_steps"], "S3_BUCKET": BUCKET,
@@ -200,9 +238,11 @@ def setup(*, journal: Journal, state: dict, config_path: Path,
 
 
 def ensure_forwarding(*, journal: Journal, state: dict) -> None:
+    """Restore the recorded lease before starting SSH and TensorBoard sessions."""
     run, lease = state["run"], state["lease"]
     restored = journal.run(args=["bash", str(HELPERS / "local-wrapper-lease.sh"), "restore",
-                                 f"nano-pi0-{run['instance_id']}", str(lease["INDEX"])], timeout=30)
+                                 f"nano-pi0-{run['instance_id']}", str(lease["INDEX"])], timeout=30,
+                           description="Restore local forwarding lease")
     if restored.stdout.splitlines() != [str(lease["INDEX"]), lease["SSH_SESSION"],
                                        lease["TB_SESSION"], str(lease["TB_PORT"])]:
         raise Blocked("Recorded forwarding lease metadata does not match restored ownership")
@@ -212,9 +252,11 @@ def ensure_forwarding(*, journal: Journal, state: dict) -> None:
         (lease["TB_SESSION"], base[:-1] + ["-o", "ExitOnForwardFailure=yes", "-N", "-L",
                                          f"{lease['TB_PORT']}:127.0.0.1:6006", base[-1]]),
     ):
-        result = journal.run(args=["tmux", "has-session", "-t", "=" + session], check=False)
+        result = journal.run(args=["tmux", "has-session", "-t", "=" + session], check=False,
+                             description=f"Check local session {session}")
         if result.returncode:
-            journal.run(args=["tmux", "new-session", "-d", "-s", session, shlex.join(command)])
+            journal.run(args=["tmux", "new-session", "-d", "-s", session, shlex.join(command)],
+                        description=f"Start local session {session}")
 
 
 def ensure_watcher(*, journal: Journal, state: dict) -> subprocess.Popen:
@@ -262,24 +304,31 @@ def ensure_watcher(*, journal: Journal, state: dict) -> subprocess.Popen:
 
 
 def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
+    """Start the watcher before transferring cleanup responsibility to remote services."""
     ensure_forwarding(journal=journal, state=state)
     script = (HELPERS / "start-services.sh").read_text()
     watcher = ensure_watcher(journal=journal, state=state)
     try:
+        journal.require_supervisor()
+        if watcher.poll() is not None:
+            raise Blocked("Watcher exited before launch")
         state["status"] = "awaiting_handoff"
         state["training_launch_requested"] = True
         save()
-        if watcher.poll() is not None:
-            raise Blocked("Watcher exited before launch")
     except BaseException:
-        # No remote launch was attempted; return cleanup ownership to the driver.
-        state["training_launch_requested"] = False
-        watcher.kill()
-        watcher.wait()
+        # save() may have atomically published intent before a later logging failure.
+        # Never roll back durable ownership, even if SSH was not yet dispatched.
+        saved = json.loads((journal.directory / 'state.json').read_text())
+        if not saved.get('training_launch_requested'):
+            state['training_launch_requested'] = False
+            watcher.kill()
+            watcher.wait()
         raise
+    if watcher.poll() is not None:
+        raise Blocked('Watcher exited after launch intent; use /vast-recover')
     try:
         journal.run(args=ssh_args(run=state["run"], command="bash -s"),
-                    input_text=script, timeout=120,
+                    input_text=script, timeout=120, description="Start training and backup services",
                     log_path=Path(state["run"]["run_dir"]) / "setup.log")
     except (Blocked, OSError, KeyboardInterrupt):
         # Serialize with the launcher. Lost SSH replies must not mark live runs failed.
@@ -291,7 +340,7 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
                         "test ! -e runner-requested && test ! -e run-status && "
                         "test ! -e completed && test ! -e failed && "
                         "printf 'failed launch driver\\n' > failed.tmp && mv failed.tmp failed"),
-                timeout=30, check=False)
+                timeout=30, check=False, description="Reconcile remote launch status")
         except Blocked:
             pass
         raise
@@ -299,12 +348,18 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
     save()
 
 
-def handoff(*, journal: Journal, state: dict, save: Callable[[], None],
-            wait_seconds: int = 690) -> int:
+def handoff(
+    *,
+    journal: Journal,
+    state: dict,
+    save: Callable[[], None],
+    wait_seconds: int = 690) -> int:
+    """Keep the machine-readable handoff report local while reporting readiness checks."""
     run_dir = Path(state["run"]["run_dir"])
     result = journal.run(args=[sys.executable, str(HELPERS / "check-handoff.py"),
                                str(run_dir), "--wait-seconds", str(wait_seconds)],
-                         timeout=max(wait_seconds, 35) + 15, check=False)
+                         timeout=max(wait_seconds, 35) + 15, check=False,
+                         description="Check training, backup and watcher readiness", console_output=False)
     try:
         report = json.loads(result.stdout)
     except ValueError as error:

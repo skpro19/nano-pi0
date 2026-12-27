@@ -7,7 +7,6 @@ from statistics import mean
 import numpy as np
 import torch
 
-from nano_pi0.dataset import DEFAULT_HDF5
 from nano_pi0.normalizer import Normalizer
 
 
@@ -29,6 +28,8 @@ def _evaluation_mode(model):
 
 def evaluate_rollouts(*, model, normalizer, device, subset, settings):
     """Cycle over validation demos with a repeatable, distinct seed per trial."""
+    # Episode names repeat across tasks, so open the validation subset's own file.
+    demo_file = subset.dataset.hdf5_file
     episodes = list(dict.fromkeys(subset.dataset.episode[i] for i in subset.indices))
     lengths = []
     successes = []
@@ -45,7 +46,7 @@ def evaluate_rollouts(*, model, normalizer, device, subset, settings):
             random.seed(seed)
             np.random.seed(seed)
             episode = episodes[trial % len(episodes)]
-            with open_episode(demo_file=DEFAULT_HDF5, episode_name=episode) as (env, instruction, obs):
+            with open_episode(demo_file=demo_file, episode_name=episode) as (env, instruction, obs):
                 torch.manual_seed(seed)
                 success, steps, _ = run_episode(
                     env=env,

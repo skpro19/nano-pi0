@@ -4,6 +4,8 @@
 
 - Do not implement anything unless explicitly asked by the user.
 - Do not update `README.md` unless explicitly asked by the user.
+- Do not preserve backward compatibility unless explicitly requested. Update callers and tests instead of adding legacy defaults, aliases, or migrations.
+- Bump `FORMAT_VERSION` when the checkpoint schema or required settings change. Reject older checkpoints in both training and inference before constructing the model.
 
 ## Subagents
 

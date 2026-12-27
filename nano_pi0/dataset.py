@@ -12,18 +12,13 @@ from nano_pi0.constants import (
     ROBOT_STATE_OBS_KEY,
 )
 
-DEFAULT_HDF5 = (
-    Path(__file__).resolve().parents[1]
-    / "datasets"
-    / "libero_spatial"
-    / "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate_demo.hdf5"
-)
 
 class LiberoSpatialDataset(Dataset):
 
-    def __init__(self, *, H: int, hdf5_file=DEFAULT_HDF5):
+    def __init__(self, *, H: int, hdf5_file: Path):
         """Load episodes with H-step action chunks padded at episode boundaries."""
-        with h5py.File(hdf5_file, mode="r") as file:
+        self.hdf5_file = hdf5_file
+        with h5py.File(self.hdf5_file, mode="r") as file:
             data = file["data"]
 
             # recover dimensions from demo_0

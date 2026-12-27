@@ -9,16 +9,15 @@ from typing import Any
 from torch.utils.data import DataLoader
 
 from nano_pi0.normalizer import Normalizer
-from nano_pi0.training.checkpoint import FORMAT_VERSION, checkpoint_model_config
+from nano_pi0.training.checkpoint import read_checkpoint
+from nano_pi0.training.config import dataset_path
 from nano_pi0.constants import ACTION_DIM, CAMERA_OBS_KEYS
 from nano_pi0.dataset import LiberoSpatialDataset
 
 
 
 def _validate_ckpt(*, ckpt: dict[str, Any], model: NanoPi0) -> None:
-    """Reject checkpoints whose format or frozen VLM/expert layout differs."""
-    if not isinstance(ckpt, dict) or ckpt.get("format_version") != FORMAT_VERSION:
-        raise ValueError("Unsupported checkpoint format_version")
+    """Reject checkpoints whose frozen VLM or expert layout differs."""
     identity = {
         "vlm_id": model.vlm.model_path,
         "vlm_revision": model.vlm.revision,
@@ -31,12 +30,12 @@ def _validate_ckpt(*, ckpt: dict[str, Any], model: NanoPi0) -> None:
 
 def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda")) -> dict[str, Any]:
     """Load the policy from the path."""
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    ckpt = read_checkpoint(ckpt_path)
 
     # Restore the trained architecture independently of the current training YAML.
     model = NanoPi0(
         vlm_revision=ckpt["model_identity"]["vlm_revision"],
-        **checkpoint_model_config(ckpt),
+        **ckpt["config"]["model"],
     )
     _validate_ckpt(ckpt=ckpt, model=model)
     model.action_expert.load_state_dict(ckpt["action_expert"], strict=True, assign=False)
@@ -48,7 +47,8 @@ def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda"))
     
     return {
         "model": model,
-        "normalizer": normalizer, 
+        "demo_file": dataset_path(ckpt["config"]["dataset"]),
+        "normalizer": normalizer,
         "device": device
     }
 
@@ -137,7 +137,7 @@ if __name__ == "__main__":
     # model = policy["model"]
     # normalizer = policy["normalizer"]
 
-    dataset = LiberoSpatialDataset(H=policy["model"].action_chunk_size)
+    dataset = LiberoSpatialDataset(H=policy["model"].action_chunk_size, hdf5_file=policy["demo_file"])
     dataloader = DataLoader(dataset, batch_size=10, shuffle=True)
 
     batch_0 = next(iter(dataloader))

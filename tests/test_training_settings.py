@@ -7,7 +7,7 @@ import unittest
 import yaml
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from nano_pi0.training.config import load_config
+from nano_pi0.training.config import PROJECT_ROOT, dataset_path, load_config
 from nano_pi0.training.logging import log_epoch, log_step, tensorboard_writer
 
 
@@ -18,6 +18,7 @@ def make_settings(**overrides):
         "num_steps": 1,
         "learning_rate": 0.001,
         "seed": 42,
+        "dataset": {"root": "datasets/example", "tasks": ["pick_up_bowl"]},
         "model": {
             "action_chunk_size": 8,
             "action_expert": {"d_model": 96, "nhead": 6, "num_layers": 3},
@@ -84,13 +85,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_missing_required_keys_fail(self):
         """Both top-level and nested required settings must be present."""
-        for key in ("batch_size", "model"):
+        for key in ("batch_size", "dataset", "model"):
             settings = make_settings()
             del settings[key]
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 self.load_mapping(settings)
 
         for section, key in (
+            ("dataset", "root"),
+            ("dataset", "tasks"),
             ("model", "action_chunk_size"),
             ("model", "action_expert"),
             ("vlm", "revision"),
@@ -110,6 +113,26 @@ class ConfigTests(unittest.TestCase):
             del settings["model"]["action_expert"][key]
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 self.load_mapping(settings)
+
+    def test_dataset_path_uses_project_or_absolute_root(self):
+        """Resolve dataset roots without requiring the demo file to exist."""
+        settings = self.load_settings()["dataset"]
+        self.assertEqual(dataset_path(settings), PROJECT_ROOT / "datasets/example/pick_up_bowl_demo.hdf5")
+        with TemporaryDirectory() as directory:
+            settings = self.load_settings(dataset={"root": directory, "tasks": ["place_plate"]})
+            self.assertEqual(dataset_path(settings["dataset"]), Path(directory) / "place_plate_demo.hdf5")
+
+    def test_invalid_dataset_settings_fail(self):
+        """Require one bare task name and a nonempty dataset root."""
+        for root in (None, 42, "", "  "):
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, "dataset.root"):
+                self.load_settings(dataset={"root": root, "tasks": ["task"]})
+        for tasks in (
+            None, "task", [], ["one", "two"], [None], [""], ["  "],
+            ["../task"], ["suite/task"], [r"suite\task"], ["task_demo.hdf5"], ["task.txt"],
+        ):
+            with self.subTest(tasks=tasks), self.assertRaisesRegex(ValueError, "dataset.tasks"):
+                self.load_settings(dataset={"root": "datasets", "tasks": tasks})
 
     def test_invalid_model_settings_fail(self):
         """Model dimensions must be positive integers compatible with embeddings and attention."""

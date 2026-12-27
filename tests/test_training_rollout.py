@@ -18,7 +18,8 @@ class RolloutTests(unittest.TestCase):
         """Repeat validation states, not frames, without advancing training RNGs."""
         model = torch.nn.Identity()
         subset = SimpleNamespace(
-            dataset=SimpleNamespace(episode=["train", "a", "a", "b"]), indices=[1, 2, 3]
+            dataset=SimpleNamespace(episode=["train", "a", "a", "b"], hdf5_file="pick_demo.hdf5"),
+            indices=[1, 2, 3],
         )
         normalizer = Normalizer(
             actions_mean=torch.zeros(7), actions_std=torch.ones(7),
@@ -31,10 +32,12 @@ class RolloutTests(unittest.TestCase):
             trials.append((env, random.random(), np.random.rand(), torch.rand(()).item()))
             return (True, 3, "success") if env == "a" else (False, 9, "step_limit")
 
-        simulator = SimpleNamespace(
-            open_episode=lambda **kw: nullcontext((kw["episode_name"], "task", {})),
-            run_episode=run_episode,
-        )
+        def open_episode(*, demo_file, episode_name):
+            """Verify validation trials use the task that owns the held-out episodes."""
+            self.assertEqual(demo_file, "pick_demo.hdf5")
+            return nullcontext((episode_name, "task", {}))
+
+        simulator = SimpleNamespace(open_episode=open_episode, run_episode=run_episode)
         python_state = random.getstate()
         numpy_state = np.random.get_state()
         torch_state = torch.get_rng_state()

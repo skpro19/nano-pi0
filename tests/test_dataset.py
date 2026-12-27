@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 
 from nano_pi0.constants import CAMERA_OBS_KEYS, ROBOT_STATE_OBS_KEY
 from nano_pi0.dataset import LiberoSpatialDataset
-from nano_pi0.training.data import fit_normalizer
+from nano_pi0.training.data import build_data, fit_normalizer
 
 
 def write_task_file(
@@ -211,6 +211,60 @@ class MultiTaskNormalizerTests(unittest.TestCase):
         low, high = sorted(task_means.values())
         self.assertLess(low, combined)
         self.assertLess(combined, high)
+
+
+class TaskSamplingVerificationTests(unittest.TestCase):
+    def test_frame_uniform_task_mix_matches_training_frames(self):
+        """Batches sample tasks by training-frame share, not equally per task."""
+        directory = self.enterContext(TemporaryDirectory())
+        root = Path(directory)
+        # Both tasks keep one training demo after a 50% split: 2 vs 5 frames.
+        write_task_file(
+            path=root / "first_demo.hdf5",
+            instruction="pick up the bowl",
+            episode_lengths=[2, 2],
+        )
+        write_task_file(
+            path=root / "second_demo.hdf5",
+            instruction="place the bowl on the plate",
+            episode_lengths=[5, 5],
+            action_offset=1000.0,
+            state_offset=500.0,
+        )
+        config = {
+            "dataset": {"root": str(root), "tasks": ["first", "second"]},
+            "model": {"action_chunk_size": 2},
+            "batch_size": 2,
+            "shuffle": True,
+            "num_workers": 0,
+            "pin_memory": False,
+            "drop_last": False,
+            "persistent_workers": False,
+            "seed": 42,
+            "validation": {"enabled": True, "fraction": 0.5},
+        }
+        train_loader, _, _ = build_data(config)
+        dataset = train_loader.dataset.dataset
+        train_indices = train_loader.dataset.indices
+        expected = {
+            task: sum(1 for idx in train_indices if dataset.task[idx] == task)
+            for task in ("first", "second")
+        }
+        self.assertEqual(expected, {"first": 2, "second": 5})
+
+        observed = {"first": 0, "second": 0}
+        for step, batch in enumerate(train_loader):
+            for task in batch["task"]:
+                observed[task] += 1
+            if step == 999:
+                break
+        total = sum(observed.values())
+        expected_total = sum(expected.values())
+        first_share = observed["first"] / total
+        expected_first_share = expected["first"] / expected_total
+        self.assertAlmostEqual(first_share, expected_first_share, delta=0.03)
+        # Frame-uniform leaves the bigger task dominant instead of a 50/50 mix.
+        self.assertGreater(abs(first_share - 0.5), 0.15)
 
 
 if __name__ == "__main__":

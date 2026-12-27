@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 7 stores fresh-run checkpoints with task-qualified splits and rollout scores.
-FORMAT_VERSION = 7
+# Version 8 stores fresh-run checkpoints with task-qualified splits and rollout scores.
+FORMAT_VERSION = 8
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",
@@ -64,7 +64,6 @@ class CheckpointRun:
         *,
         config,
         model,
-        optimizer,
         normalizer,
         train_loader,
         val_loader):
@@ -72,7 +71,6 @@ class CheckpointRun:
         self.config = config
         self.settings = config["checkpoint"]
         self.model = model
-        self.optimizer = optimizer
         self.normalizer = normalizer
         self.run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
         self.global_step = 0
@@ -116,8 +114,6 @@ class CheckpointRun:
             "episode_split": self.split,
             "model_identity": self.identity,
             "action_expert": self.model.action_expert.state_dict(),
-            "optimizer_type": type(self.optimizer).__name__,
-            "optimizer": self.optimizer.state_dict(),
             "normalizer": self.normalizer.state_dict(),
         }
         directory = PROJECT_ROOT / self.settings["save_dir"] / self.run_id

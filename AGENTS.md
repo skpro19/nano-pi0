@@ -10,7 +10,7 @@
 ## Subagents
 
 - Proactively delegate work when a subagent can save time or provide an independent check. Handle small, straightforward tasks directly.
-- Use `scout` to explore unfamiliar code, `planner` to break down complex changes, `worker` or `worker-ds-flash` for well-defined implementation and testing tasks, and `reviewer` for an independent review of significant changes.
+- Use `scout` to explore unfamiliar code, `planner` to break down complex changes, `worker` for well-defined implementation and testing tasks, and `reviewer` for an independent review of significant changes. Use `worker-astra` or `reviewer-astra` for the corresponding role with GPT-6.3 Astra at medium reasoning, or `worker-deepseek` for implementation and testing with DeepSeek Flash at high reasoning.
 - Run independent tasks in parallel. Give each subagent the relevant context, a clear goal, and a non-overlapping edit scope. Review and verify the combined result before reporting back.
 
 ## Readability and Python style

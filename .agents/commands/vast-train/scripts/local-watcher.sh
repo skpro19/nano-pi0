@@ -11,8 +11,7 @@
 #   setsid nohup bash "$RUN_DIR/watcher.sh" >"$RUN_DIR/watcher.out" 2>&1 </dev/null &
 #
 # The watcher owns the cleanup decision for exactly one instance. It reads the
-# remote run state over SSH and may only destroy the instance after the cleanup
-# gate is open: before `run-status=running` (setup phase), or after a directly
+# remote run state over SSH and may only destroy the instance after a directly
 # observed remote `state/completed` / `state/failed` marker. Connectivity
 # failures never open the gate; they keep the watcher in its retry loop.
 #
@@ -123,7 +122,7 @@ ssh_remote() {
     ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "root@$SSH_HOST" "$@"
 }
 
-# Diagnostic only: exists/absent/unknown. Never authorizes cleanup by itself.
+# Require an unambiguous ID and label. Inventory alone never authorizes cleanup.
 instance_status() {
   local raw rc
   raw=$(timeout --signal=TERM --kill-after=5s 45s vastai show instances --raw 2>/dev/null)
@@ -132,15 +131,13 @@ instance_status() {
     echo unknown
     return
   fi
-  if ! printf '%s' "$raw" | jq -e 'type=="array"' >/dev/null 2>&1; then
-    echo unknown
-    return
-  fi
-  if printf '%s' "$raw" | jq -e --argjson id "$INSTANCE_ID" 'any(.[]; .id == $id)' >/dev/null 2>&1; then
-    echo exists
-  else
-    echo absent
-  fi
+  printf '%s' "$raw" | jq -er --argjson id "$INSTANCE_ID" --arg label "$INSTANCE_LABEL" '
+    if type != "array" or any(.[]; (.id | type) != "number") then "unknown"
+    else map(select(.id == $id or .label == $label)) |
+      if length == 0 then "absent"
+      elif length == 1 and .[0].id == $id and .[0].label == $label then "exists"
+      else "unknown" end
+    end' 2>/dev/null || echo unknown
 }
 
 probe() {
@@ -153,6 +150,22 @@ probe() {
     line=\$(tr '\r' '\n' < $REMOTE_LOG 2>/dev/null | grep -v '^$' | tail -n 1)
     printf 'LAST_LOG=%s\n' \"\$line\"" 2>/dev/null
 }
+
+# If the driver died between durable intent and SSH dispatch, serialize with any
+# delayed launcher. A runner request or any run evidence forbids a failure marker.
+reconcile_unstarted_launch() (
+  [ -n "${ITERATION_DIR:-}" ] && [ -f "$ITERATION_DIR/driver.lock" ] || return 1
+  exec 9<"$ITERATION_DIR/driver.lock" || return 1
+  flock -n 9 || return 1
+  jq -e --argjson id "$INSTANCE_ID" --arg label "$INSTANCE_LABEL" '
+    .training_launch_requested == true and .instance_id == $id and
+    .run.instance_id == $id and .run.label == $label and .status == "awaiting_handoff"
+  ' "$ITERATION_DIR/state.json" >/dev/null || return 1
+  ssh_remote "cd $REMOTE_STATE && exec 9>launch.lock && flock -w 20 9 &&
+    test ! -e runner-requested && test ! -e run-status && test ! -e train-pane &&
+    test ! -e runner-pid && test ! -e completed && test ! -e failed &&
+    printf 'failed launch driver\\n' > failed.tmp && mv failed.tmp failed"
+)
 
 wait_for_backup_final() {
   # Bound both the SSH subprocess and sleep by the remaining elapsed-time budget.
@@ -198,9 +211,7 @@ verify_run() {
 }
 
 cleanup() {
-  if [ "$RUN_STARTED" != yes ]; then
-    log "cleanup gate open: setup phase (RUN_STARTED=no); destroying"
-  elif [ "$TERMINAL_CONFIRMED" = yes ]; then
+  if [ "$TERMINAL_CONFIRMED" = yes ]; then
     if [ "$OUTCOME" = success ] && [ "$SUCCESS_BACKUP_VERIFIED" != yes ] \
         && [ "$DESTROY_ON_BACKUP_FAILURE" != yes ]; then
       log "cleanup refused: success backup/S3 verification incomplete; leaving instance untouched (set DESTROY_ON_BACKUP_FAILURE=yes to override)"
@@ -209,7 +220,7 @@ cleanup() {
     fi
     log "cleanup gate open: terminal marker confirmed; destroying"
   else
-    log "cleanup refused: RUN_STARTED=yes and TERMINAL_CONFIRMED=no; leaving instance untouched"
+    log "cleanup refused: no remote terminal marker; leaving instance untouched"
     CLEANUP_STATUS=refused_gate_closed
     return 0
   fi
@@ -220,6 +231,11 @@ cleanup() {
     return 0
   fi
 
+  if [ "$(instance_status)" != exists ]; then
+    log 'cleanup refused: could not confirm exact instance ID and label'
+    CLEANUP_STATUS=refused_identity_unverified
+    return 0
+  fi
   log "cleanup: destroying instance $INSTANCE_ID ($INSTANCE_LABEL)"
   if timeout --signal=TERM --kill-after=5s 60s vastai destroy instance "$INSTANCE_ID" -y >>"$LOG" 2>&1; then
     log "destroy command accepted"
@@ -440,6 +456,11 @@ while true; do
       log "could not publish handoff acknowledgement; will retry"
       rm -f "$READY_FILE.tmp.$$"
     fi
+  fi
+  if [ "$RUN_OBSERVED" != yes ] && [ -z "$RUN_STATUS" ] && [ "$TRAIN_SESSION_STATE" = no ] &&
+      [ "$COMPLETED" = no ] && [ "$FAILED" = no ] && reconcile_unstarted_launch; then
+    log 'driver gone before runner request; re-probing for terminal marker'
+    continue
   fi
   if [ "$RUN_STARTED" = yes ] && [ "$TRAIN_SESSION_STATE" != yes ]; then
     log "inconsistency: train session missing without terminal marker; continuing to poll"

@@ -17,10 +17,13 @@ import uuid
 
 from create_request import DISK_GB
 from hardware_gate import cpu_rank, evaluate
+from machine_history import recent_results, record_result
+import policy
+from policy import MAX_PRICE
 from s3_presign import export_credentials, presign
 from ssh_endpoint import select_endpoint
 from workflow_common import (
-    BUCKET, DATASET_PATH, Blocked, HELPERS, MAX_PRICE, PROFILE, REGION, REPO, Journal,
+    BUCKET, DATASET_PATH, Blocked, HELPERS, PROFILE, REGION, REPO, Journal,
     git_preflight, instances, load_hf_token, lock, now, ssh_args, write_json,
 )
 
@@ -29,7 +32,6 @@ OFFER_QUERY = (
     "cpu_cores_effective>=24 cpu_ram>=64 pci_gen>=4 pcie_bw>=20 inet_down>=500 "
     f"inet_up>=200 reliability>=0.99 rentable=true verification=verified gpu_display_active=false disk_space>={DISK_GB}"
 )
-CREATE_VISIBILITY_SECONDS = 60
 
 # Vast search syntax uses GB; raw RAM fields are reported in MB by the CLI.
 OFFER_MINIMUMS = {
@@ -109,39 +111,54 @@ def verify_s3_access() -> None:
                 pass
 
 
-def shortlist(*, offers: list, quarantine: dict[str, float], epoch: float) -> list[dict]:
+def shortlist(
+    *,
+    offers: list,
+    quarantine: dict[str, float],
+    epoch: float,
+    history: dict[int, dict] | None = None) -> list[dict]:
+    """Enforce every hard gate before ranking eligible, distinct machines."""
     ranked = []
     for offer in offers:
         try:
             rank = cpu_rank(offer["cpu_name"])
-            if (offer["gpu_name"] != "RTX 4090" or offer["num_gpus"] != 1
+            if (offer["gpu_name"] != "RTX 4090" or type(offer["num_gpus"]) is not int
+                    or offer["num_gpus"] != 1
                     or offer["rentable"] is not True or offer["verification"] != "verified"
                     or offer["gpu_display_active"] is not False):
                 continue
-            if any(not math.isfinite(float(offer[key])) or float(offer[key]) < minimum
+            if any(isinstance(offer[key], bool) or not math.isfinite(float(offer[key]))
+                   or float(offer[key]) < minimum
                    for key, minimum in OFFER_MINIMUMS.items()):
                 continue
-            numeric = {key: float(offer[key]) for key in (
-                "dph_total", "disk_bw", "reliability", "cpu_cores_effective", "cpu_ram", "pcie_bw")}
-            if rank is None or any(not math.isfinite(value) for value in numeric.values()):
+            if rank is None or any(isinstance(offer[key], bool) or not math.isfinite(float(offer[key]))
+                                   or float(offer[key]) < 0 for key in ("dph_total", "disk_bw")):
                 continue
-            if not 0 <= numeric["dph_total"] <= MAX_PRICE:
+            if float(offer["dph_total"]) > MAX_PRICE:
                 continue
-            if quarantine.get(str(offer["machine_id"]), 0) > epoch - 86400:
+            if quarantine.get(str(offer["machine_id"]), -math.inf) > epoch - policy.GPU_QUARANTINE_SECONDS:
                 continue
             if (type(offer["id"]) is not int or offer["id"] <= 0
                     or type(offer["machine_id"]) is not int or offer["machine_id"] <= 0):
                 continue
-            ranked.append((rank, numeric["dph_total"], -numeric["disk_bw"], -numeric["reliability"], offer))
-        except (KeyError, TypeError, ValueError):
+            evidence = (history or {}).get(offer["machine_id"])
+            if evidence and evidence["outcome"] != "passed":
+                continue
+            key = policy.ranking_key(offer=offer, cpu_rank=rank, success=evidence)
+            ranked.append((key, offer))
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-    ranked.sort(key=lambda entry: entry[:4])
-    return [entry[-1] for entry in ranked[:3]]
+    chosen = {}
+    for _, offer in sorted(ranked, key=lambda entry: entry[0]):
+        chosen.setdefault(offer["machine_id"], offer)
+    return list(chosen.values())[:policy.MAX_ATTEMPTS]
 
 
 def search_offers(*, journal: Journal, directory: Path, excluded: set[int]) -> list[dict]:
+    """Keep provider JSON in the attempt log and print only a compact shortlist."""
     result = journal.run(args=["vastai", "search", "offers", OFFER_QUERY, "--order", "dph_total+",
-                               "--storage", str(DISK_GB), "--raw"], log_path=directory / "offers.log")
+                               "--storage", str(DISK_GB), "--raw"], log_path=directory / "offers.log",
+                         description="Search verified RTX 4090 offers", console_output=False)
     try:
         offers = json.loads(result.stdout)
         if not isinstance(offers, list):
@@ -158,9 +175,23 @@ def search_offers(*, journal: Journal, directory: Path, excluded: set[int]) -> l
                     quarantine[machine] = max(float(timestamp), quarantine.get(machine, 0))
             except ValueError:
                 continue
-    chosen = shortlist(offers=[offer for offer in offers if offer.get("machine_id") not in excluded],
-                       quarantine=quarantine, epoch=time.time())
+    epoch = time.time()
+    history = recent_results(directory=path.parent, epoch=epoch)
+    available = [offer for offer in offers if isinstance(offer, dict)
+                 and type(offer.get("machine_id")) is int and offer["machine_id"] not in excluded]
+    chosen = shortlist(offers=available, quarantine=quarantine, epoch=epoch, history=history)
     write_json(path=directory / "offers.json", value={"captured_at": now(), "offers": chosen})
+    journal.progress(text=f"Offers: {len(offers)} returned; {len(chosen)} shortlisted; "
+                          f"cap ${MAX_PRICE:.2f}/h; logs: {directory}")
+    for index, offer in enumerate(chosen, start=1):
+        machine = offer["machine_id"]
+        evidence = history.get(machine)
+        summary = (f"prior pass: {evidence['latency_ms']}ms, {evidence['upload_kbps']} KB/s, "
+                   f"{evidence['pcie_gbps']} GB/s H2D" if evidence else "no recent pass")
+        journal.progress(text=f"#{index} offer={offer['id']} machine={machine} "
+                              f"${float(offer['dph_total']):.3f}/h {offer['cpu_name']} "
+                              f"PCIe={offer['pcie_bw']} GB/s down/up={offer['inet_down']}/"
+                              f"{offer['inet_up']} Mbps; {summary}")
     if not chosen:
         raise Blocked("No supported, non-quarantined offers under the price cap")
     return chosen
@@ -199,15 +230,16 @@ def quarantine_machine(machine: int) -> None:
 def destroy_provisional(*, journal: Journal, attempt: dict, save: Callable[[], None]) -> None:
     """Destroy only an exact, unlaunched provisioning rental after verified absence."""
     identity = attempt["instance_id"]
-    record = next((item for item in instances(journal) if item["id"] == identity), None)
-    if record is not None and record.get("label") != attempt["label"]:
+    matches = [item for item in instances(journal)
+               if item['id'] == identity or item.get('label') == attempt['label']]
+    if len(matches) > 1 or (matches and (matches[0]['id'] != identity or matches[0].get('label') != attempt['label'])):
         raise Blocked("Provisional instance identity mismatch; refusing destruction")
-    if record is not None:
+    if matches:
         journal.run(args=["vastai", "destroy", "instance", str(identity), "-y"], check=False,
                     log_path=journal.directory / "provision.log")
     for _ in range(24):
         # A failed or malformed query raises; it never proves absence.
-        if not any(item["id"] == identity for item in instances(journal)):
+        if not any(item['id'] == identity or item.get('label') == attempt['label'] for item in instances(journal)):
             attempt["status"] = "removed"
             save()
             journal.event(kind="provisional_removed", instance_id=identity)
@@ -226,6 +258,8 @@ def cleanup_unlaunched(
         raise Blocked("Training launch intent is set; watcher owns cleanup")
     candidates = [attempt for attempt in state.get("attempts", [])
                   if attempt.get("status") in {"created", "accepted"}]
+    if any(attempt.get('status') == 'create_requested' for attempt in state.get('attempts', [])):
+        raise Blocked('Create unresolved; supervisor must reconcile the durable receipt')
     if not candidates:
         return "nothing_to_cleanup"
     if len(candidates) != 1:
@@ -244,7 +278,7 @@ def cleanup_unlaunched(
     return "removed_and_verified"
 
 
-def network_gate(*, journal: Journal, run: dict, directory: Path) -> bool:
+def network_gate(*, journal: Journal, run: dict, directory: Path) -> dict:
     """Measure S3 PUT latency and upload speed on the instance before setup."""
     key = f"runs/.netgate/{uuid.uuid4().hex}"
     urls = journal.run(args=[sys.executable, str(HELPERS / "s3_presign.py"),
@@ -255,11 +289,22 @@ def network_gate(*, journal: Journal, run: dict, directory: Path) -> bool:
         script = (f"export S3_PRESIGNED_PUT={shlex.quote(signed['put_object'])}\n"
                   f"export S3_PRESIGNED_DELETE={shlex.quote(signed['delete_object'])}\n"
                   + (HELPERS / "network-gate.sh").read_text())
-    except (ValueError, KeyError) as error:
+    except (ValueError, KeyError, TypeError) as error:
         raise Blocked("Could not generate network-gate credentials") from error
     result = journal.run(args=ssh_args(run=run, command="bash -s"), input_text=script,
-                         timeout=700, check=False, log_path=directory / "network.log")
-    return result.returncode == 0 and any(line.startswith("PASSED") for line in result.stdout.splitlines())
+                         timeout=700, check=False, log_path=directory / "network.log",
+                         description="Measure S3 PUT latency and upload speed")
+    # Only a complete, unambiguous report is evidence about this machine.
+    verdicts = [line for line in result.stdout.splitlines() if line.startswith(("PASSED", "REJECTED"))]
+    verdict = verdicts[0] if len(verdicts) == 1 else ""
+    passed = re.fullmatch(r"PASSED +latency=(\d+)ms +upload=(\d+) KB/s", verdict)
+    if result.returncode == 0 and passed:
+        return {"passed": True, "latency_ms": int(passed[1]), "upload_kbps": int(passed[2])}
+    if result.returncode == 1 and verdict.startswith("REJECTED: "):
+        # Missing samples can be caused by credentials or transport, not poor routing.
+        confirmed = verdict.endswith("median cannot pass") or verdict.startswith("REJECTED: median ")
+        return {"passed": False, "confirmed": confirmed, "reason": verdict}
+    raise Blocked(f"Incomplete network probe (exit {result.returncode}); see {directory / 'network.log'}")
 
 
 def _read_receipt(*, path: Path) -> dict:
@@ -274,8 +319,33 @@ def _read_receipt(*, path: Path) -> dict:
         raise Blocked("Malformed create receipt; state is unknown") from error
 
 
+class BoundedJournal:
+    """Cap commands in nested helpers without mutating the journal used for cleanup."""
+
+    def __init__(self, *, journal: Journal, deadline: float, stage: str):
+        self.journal = journal
+        self.deadline = min(deadline, journal.deadline) if isinstance(journal, BoundedJournal) else deadline
+        self.stage = stage
+
+    def __getattr__(self, name: str):
+        return getattr(self.journal, name)
+
+    def remaining(self) -> float:
+        """Stop before another operation when the monotonic budget is spent."""
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise Blocked(f"{self.stage} deadline expired; no replacement rented")
+        return seconds
+
+    def run(self, *, timeout: float = 60, **kwargs):
+        """Apply this stage's remaining time as an upper bound, not a new timeout."""
+        return self.journal.run(timeout=min(timeout, self.remaining()), **kwargs)
+
+
 def _wait_for_created_instance(*, journal: Journal, attempt: dict, identity: int | None) -> dict:
-    deadline = time.monotonic() + CREATE_VISIBILITY_SECONDS
+    """Wait only for exact identity; unknown creation must never permit retry."""
+    deadline = time.monotonic() + policy.CREATE_VISIBILITY_SECONDS
+    journal = BoundedJournal(journal=journal, deadline=deadline, stage="Create visibility")
     while True:
         records = instances(journal)
         by_label = [item for item in records if item.get("label") == attempt["label"]]
@@ -297,42 +367,116 @@ def _wait_for_created_instance(*, journal: Journal, attempt: dict, identity: int
         if time.monotonic() >= deadline:
             raise Blocked(f"Create outcome unknown for {attempt['label']}; no replacement rented")
         journal.progress(text=f"Waiting for exact create label {attempt['label']} to become visible")
-        time.sleep(min(5, max(0, deadline - time.monotonic())))
+        time.sleep(min(2, journal.remaining()))
 
 
-def provision(*, journal: Journal, state: dict, directory: Path,
-              commit: str, save: Callable[[], None], branch: str) -> dict:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+def wait_for_start(*, journal: BoundedJournal, record: dict, attempt: dict) -> dict:
+    """Poll provider state with a real elapsed-time limit and reject terminal states early."""
+    started = time.monotonic()
+    polls = BoundedJournal(journal=journal, deadline=started + policy.STARTUP_SECONDS, stage="Startup")
+    identity = attempt["instance_id"]
+    while True:
+        elapsed = time.monotonic() - started
+        status = str(record.get("actual_status", "unknown")).lower()
+        message = str(record.get("status_msg", ""))
+        journal.progress(text=f"Instance {identity}: {status} ({elapsed:.0f}s since creation)")
+        if _gpu_start_failure(message):
+            quarantine_machine(attempt["offer"]["machine_id"])
+            return {"rejected": "GPU startup error; quarantined for 24h"}
+        if "unable to start" in message.lower() or status in {"error", "failed", "exited", "offline", "stopped"}:
+            return {"rejected": f"provider startup failure (status={status})", "cooldown": "startup"}
+        journal.remaining()
+        if elapsed >= policy.STARTUP_SECONDS:
+            return {"rejected": f"startup timed out after {elapsed:.0f}s (status={status})"}
+        if status == "running":
+            return {"record": record}
+        time.sleep(min(policy.poll_seconds(status=status, elapsed=elapsed), polls.remaining()))
+        if time.monotonic() >= polls.deadline:
+            journal.remaining()
+            return {"rejected": f"startup timed out (status={status})"}
+        record = next((item for item in instances(polls) if item["id"] == identity), None)
+        if record is None or record.get("label") != attempt["label"]:
+            raise Blocked("Created instance disappeared or label changed during startup; state is unknown")
+
+
+def reject(
+    *,
+    journal: Journal,
+    attempt: dict,
+    save: Callable[[], None],
+    reason: str,
+    cooldown: str | None = None) -> None:
+    """Save rejection evidence and verify destruction before allowing another offer."""
+    attempt["rejected"] = reason
+    save()
+    machine = attempt["offer"]["machine_id"]
+    journal.progress(text=f"Rejected machine {machine}: {reason}; verifying removal")
+    journal.event(kind="provisional_rejected", instance_id=attempt["instance_id"], reason=reason)
+    destroy_provisional(journal=journal, attempt=attempt, save=save)
+    if cooldown:
+        record_result(directory=REPO / ".vast-train-local", machine=machine, outcome=cooldown)
+        journal.progress(text=f"Machine {machine}: {cooldown} cooldown {policy.COOLDOWN_SECONDS[cooldown] // 60} min")
+
+
+def provision(
+    *,
+    journal: Journal,
+    state: dict,
+    directory: Path,
+    commit: str,
+    save: Callable[[], None],
+    branch: str) -> dict:
+    """Try distinct rentals within one monotonic budget, leaving cleanup unbounded by it."""
+    cleanup_journal = journal
+    journal = BoundedJournal(journal=journal, deadline=time.monotonic() + policy.PROVISION_SECONDS,
+                             stage="Provisioning")
+    root = directory
     attempts = state.setdefault("attempts", [])
     while True:
-        if len(attempts) >= 3:
+        if len(attempts) >= policy.MAX_ATTEMPTS:
             raise Blocked("All three provisioning attempts failed; no filters were weakened")
+        remaining = journal.remaining()
+        number = len(attempts) + 1
+        directory = root / f"attempt-{number:02d}"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        journal.progress(text=f"Provisioning attempt {number}/{policy.MAX_ATTEMPTS}; {remaining:.0f}s remaining")
         excluded = {attempt["offer"]["machine_id"] for attempt in attempts}
         offer = search_offers(journal=journal, directory=directory, excluded=excluded)[0]
+        journal.progress(text=f"Selected offer={offer['id']} machine={offer['machine_id']} "
+                              f"location={offer.get('geolocation', 'unknown')}; ${float(offer['dph_total']):.3f}/h")
         git_preflight(journal=journal, expected=commit, branch=branch)
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
         label = f"nano-pi0-train-{timestamp}-{uuid.uuid4().hex[:12]}"
         attempt = {"label": label, "offer": offer, "status": "create_requested", "created_at": now()}
+        if any(record.get("label") == label for record in instances(journal)):
+            raise Blocked("Instance label existed before create; refusing to rent or adopt it")
+        # Never initiate a rental without time for the full request and visibility window.
+        if journal.remaining() < policy.CREATE_SECONDS + policy.CREATE_VISIBILITY_SECONDS:
+            raise Blocked("Provisioning deadline too close to create and verify a rental")
+        journal.require_supervisor()
         attempts.append(attempt)
         state["status"] = "provisioning"
         save()  # Durable intent before any create request.
         journal.event(kind="create_requested", label=label, offer_id=offer["id"])
-        if any(record.get("label") == label for record in instances(journal)):
-            raise Blocked("Instance label existed before create; refusing to rent or adopt it")
         receipt_path = directory / f"create-{label}.json"
         result = journal.run(args=[sys.executable, str(HELPERS / "create_request.py"),
                                    "--offer-id", str(offer["id"]), "--label", label,
                                    "--result", str(receipt_path)],
-                             check=False, sensitive=True, timeout=120)
+                             check=False, sensitive=True, timeout=policy.CREATE_SECONDS,
+                             description=f"Rent offer {offer['id']} on machine {offer['machine_id']}")
         journal.event(kind="create_returned", exit_code=result.returncode)
         if result.returncode != 0 and not receipt_path.exists():
             raise Blocked("Create transport failed without a receipt; state is unknown")
         receipt = _read_receipt(path=receipt_path)
+        if receipt.get('offer_id') != offer['id']:
+            raise Blocked('Create receipt offer mismatch; refusing adoption')
         outcome = receipt.get("outcome")
         if outcome == "rejected":
             if any(record.get("label") == label for record in instances(journal)):
                 raise Blocked("Rejection receipt conflicts with an exact-label instance; no replacement rented")
             attempt["status"] = "removed"
+            attempt["rejected"] = f"Create rejected: {receipt.get('reason', 'unknown')}"
+            journal.progress(text=attempt["rejected"])
             save()
             journal.event(kind="create_explicitly_rejected", label=label,
                           reason=receipt.get("reason", "unknown"))
@@ -349,50 +493,55 @@ def provision(*, journal: Journal, state: dict, directory: Path,
         run_dir = REPO / f".vast-train-local/nano-pi0-{identity}"
         run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_json(path=run_dir / "instance.json", value=record)
-        rejected = False
-        for _ in range(60):
-            message = str(record.get("status_msg", ""))
-            gpu_failure = _gpu_start_failure(message)
-            if gpu_failure or "unable to start" in message.lower():
-                if gpu_failure:
-                    quarantine_machine(attempt["offer"]["machine_id"])
-                rejected = True
-                break
-            if record.get("actual_status") == "running":
-                break
-            time.sleep(10)
-            records = instances(journal)
-            record = next((item for item in records if item["id"] == identity), None)
-            if record is None:
-                raise Blocked("Created instance disappeared while starting; state is unknown")
-        else:
-            rejected = True
-        if rejected:
-            attempt["rejected"] = "instance did not start"
-            save()
-            destroy_provisional(journal=journal, attempt=attempt, save=save)
+        started = time.monotonic()
+        startup = wait_for_start(journal=journal, record=record, attempt=attempt)
+        startup_seconds = round(time.monotonic() - started, 1)
+        if "rejected" in startup:
+            reject(journal=cleanup_journal, attempt=attempt, save=save,
+                   reason=startup["rejected"], cooldown=startup.get("cooldown"))
             continue
+        record = startup["record"]
         write_json(path=run_dir / "instance.json", value=record)  # Sensitive, mode 600.
         actual_price = _actual_price(record)
-        selected = select_endpoint(journal=journal, record=record, attempt=attempt,
+        journal.progress(text=f"Instance {identity} running at ${actual_price:.3f}/h; checking SSH")
+        ssh_journal = BoundedJournal(journal=journal, deadline=time.monotonic() + policy.SSH_SECONDS,
+                                     stage="SSH readiness")
+        selected = select_endpoint(journal=ssh_journal, record=record, attempt=attempt,
                                    known_hosts=run_dir / "known_hosts", save=save)
         run = {**selected, "known_hosts": str(run_dir / "known_hosts"),
                "instance_id": identity, "label": label, "run_dir": str(run_dir),
                "offer": attempt["offer"], "actual_price": actual_price}
         probe_result = journal.run(args=ssh_args(run=run, command="bash -s"),
                                    input_text=(HELPERS / "hardware-probe.sh").read_text(),
-                                   timeout=120, check=False, log_path=directory / f"hardware-{identity}.log")
+                                   timeout=120, check=False, log_path=directory / f"hardware-{identity}.log",
+                                   description=f"Probe CPU, memory, GPU and PCIe on instance {identity}")
         try:
             probe = json.loads(probe_result.stdout) if not probe_result.returncode else {}
         except ValueError:
             probe = {}
         report = evaluate(probe=probe, offer=attempt["offer"])
         write_json(path=directory / f"hardware-{identity}.json", value=report)
-        if not report["passed"] or not network_gate(journal=journal, run=run, directory=directory):
-            attempt["rejected"] = "hardware/network gate rejected"
-            save()
-            destroy_provisional(journal=journal, attempt=attempt, save=save)
+        if not report["passed"]:
+            failures = report["failures"]
+            if any(reason.startswith('Incomplete or malformed') for reason in failures):
+                raise Blocked(f'Incomplete hardware probe; inspect {directory / f"hardware-{identity}.log"}')
+            reject(journal=cleanup_journal, attempt=attempt, save=save,
+                   reason="Hardware: " + "; ".join(failures), cooldown="hardware")
             continue
+        pcie = probe["gpus"][0]["pcie_h2d_gbps"]
+        journal.progress(text=f"Hardware passed: {probe['physical_cores']} physical cores, "
+                              f"{probe['memory_bytes'] / 1e9:.1f} GB RAM, {pcie:.1f} GB/s PCIe H2D")
+        network = network_gate(journal=journal, run=run, directory=directory)
+        write_json(path=directory / "network.json", value=network)
+        if not network["passed"]:
+            reject(journal=cleanup_journal, attempt=attempt, save=save, reason=network["reason"],
+                   cooldown="network" if network["confirmed"] else None)
+            continue
+        journal.remaining()
+        journal.progress(text=f"S3 passed: latency={network['latency_ms']}ms, upload={network['upload_kbps']} KB/s")
+        record_result(directory=REPO / ".vast-train-local", machine=offer["machine_id"], outcome="passed",
+                      pcie_gbps=pcie, latency_ms=network["latency_ms"], upload_kbps=network["upload_kbps"],
+                      actual_price=actual_price, startup_seconds=startup_seconds)
         state["run"] = run
         state["instance_id"] = identity
         state["status"] = "setup"

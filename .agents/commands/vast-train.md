@@ -1,93 +1,71 @@
 ---
-description: Train Nano Pi 0 on a fresh Vast.ai RTX 4090 with durable logging and S3 backups
+description: Train Nano Pi 0 on a fresh Vast.ai RTX 4090 with supervised provisioning and S3 backups
 argument-hint: "<config-path> [--plan] [--branch <name>] [--expected-commit <sha>]"
 ---
 
-Train Nano Pi 0 on one fresh Vast.ai RTX 4090 using
-`.agents/commands/vast-train/scripts/workflow.py`. This script owns provisioning,
-setup, launching, backups, the detached watcher, and handoff; do not replace it
-with ad hoc Vast/AWS commands. The agent owns invocation and reporting only.
+Train Nano Pi 0 on one fresh RTX 4090. User arguments: `$ARGUMENTS`.
+The agent owns invocation and reporting only. Use the driver below, never ad hoc
+Vast/AWS commands. Do not edit Git, substitute revisions, relax gates, add
+`gpu_frac=1`, start a sweep, or rerun an interrupted invocation.
 
-## Inputs and invocation
+## Invocation
 
-User arguments: `$ARGUMENTS`.
-
-Require an explicit YAML config path (for example `configs/train.yaml`). Without
-one, invoke the `questionnaire` harness tool with a single question to select
-the config: list the available YAML configs (for example from `configs/*.yaml`)
-as options, let the user enter a custom path, and use their selection; do not
-pick a default config. If the tool is unavailable (for example noninteractive
-mode), ask for the path in plain text instead. Accept only optional
-`--plan`, `--branch <name>`, and `--expected-commit <sha>`. This workflow starts
-fresh runs only; there is no sweep mode. Quote paths when constructing
-commands.
+Require an explicit YAML config path. If missing, use the `questionnaire` harness
+tool with one question listing the available `configs/*.yaml` files and allowing
+a custom path. Use the selection, never a default. If unavailable, ask in text.
+Accept only the three optional flags in the argument hint; pass each only when
+explicitly supplied. Quote all values. The default branch is `main`.
 
 ```bash
-uv run --locked python .agents/commands/vast-train/scripts/workflow.py \
-  --config "$CONFIG_PATH"
+uv run --locked python .agents/commands/vast-train/scripts/workflow.py --config "$CONFIG_PATH"
 ```
 
-Add `--plan` to validate and snapshot the config without any Vast/AWS operations.
-Add `--branch` only when explicitly supplied; fresh runs default to `main`. Add
-`--expected-commit` only when supplied by a caller.
+`--plan` validates and snapshots without Vast/AWS calls. Otherwise run in the
+foreground with a bounded setup timeout (allow 3 hours for slow data transfers).
+Do not suppress stdout/stderr. Report stage and attempt progress when available.
+A named heartbeat is a wait, not a failure. Never launch a second driver to check
+on a slow one.
 
-The driver runs `uv lock --check`. It looks up `VAST_API_KEY` in the environment,
-then `~/.config/vastai/vast_api_key`, then the repository `.env`. It requires
-`HF_TOKEN_TRANSFER` (environment or repository `.env`), AWS profile
-`toy-pickplace-backup`, region `ap-south-1`, existing bucket `nano-pi0`, and local
-`datasets/libero_spatial/`. Never print or commit secrets.
+## Safety contract
 
-## Fixed policy
+- Require a clean synchronized branch on anonymous `https://github.com/skpro19/nano-pi0.git`,
+  pinned commit verified remotely, `uv lock --check`, and a full lowercase
+  40-character `vlm.revision`. The driver resolves Vast and HF credentials,
+  verifies AWS profile `toy-pickplace-backup` in `ap-south-1`, existing bucket
+  `nano-pi0`, and local `datasets/libero_spatial/`.
+- One full ~24 GiB RTX 4090, offer ≤$0.80/h, 120 GB disk, pinned PyTorch image.
+  Preserve all CPU/RAM, workspace, power, thermal, PCIe Gen4 x16, measured H2D,
+  connectivity, reliability, verification, display and S3 gates. The policy and
+  probe scripts enforce thresholds; machine history never substitutes for tests.
+- At most three machines. `scripts/policy.py` under this command defines deadlines
+  and cooldowns, including 24h GPU-start quarantine. Unknown states fail closed.
+  Require the detached local supervisor before renting, an exact creation receipt,
+  and verified removal before replacement. The driver lock protects slow live
+  operations. Keep the local host running for supervision and forwarding.
+- Require pinned CUDA/EGL/LIBERO setup, private credential transfer, dataset
+  size/SHA-256 verification via `s3://nano-pi0/datasets/libero_spatial/`, and
+  verified pinned SmolVLM2 prefetch before launch.
+- After durable launch intent **only the training watcher** may destroy, and only
+  after a remote terminal marker. Handoff requires live training, local TensorBoard,
+  fresh backup heartbeat and sync (≤300s), and live watcher observation. The watcher
+  owns `report.txt`, final sync (≤900s), run/step, S3 SHA-256 and scalar verification.
+  Failed success verification retains the rental unless the operator explicitly
+  set `DESTROY_ON_BACKUP_FAILURE=yes`.
 
-| Setting | Requirement |
-|---|---|
-| Git | Clean selected branch synchronized with anonymous `https://github.com/skpro19/nano-pi0.git`; commit pinned and verified remotely |
-| GPU / price | One full RTX 4090 (~24 GiB); offer at most $0.80/hour; record actual price |
-| Image / disk | `pytorch/pytorch:2.6.0-cuda12.6-cudnn9-runtime`; 120 GB allocated; ≥100 GB free at `/workspace` |
-| Hardware gates | ≥24 physical cores in supported families, CPU/RAM consistency, ≥64 GB RAM, GPU power ≥400 W, negotiated PCIe Gen4 x16 with measured pinned host-to-GPU throughput ≥20 GB/s, no hardware or software thermal/power slowdown |
-| Offer connectivity | Download ≥500 Mbps, upload ≥200 Mbps, reliability ≥0.99, verified/rentable, no active display; S3 latency/upload gate must pass |
-| Retry | At most three machines per run; GPU-start failures quarantine machine ID for 24 hours |
-| Data | Upload/verify `datasets/libero_spatial` to `s3://nano-pi0/datasets/libero_spatial/`, then download and verify size/SHA-256 locally on the instance |
-| Model token | Transfer `HF_TOKEN_TRANSFER` as mode-600 `HF_TOKEN` on the instance; require a full lowercase 40-character commit SHA for `vlm.revision` before renting; prefetch/verify SmolVLM2 before launch |
-| Artifacts | `s3://nano-pi0/checkpoints/<run>/` and `s3://nano-pi0/runs/<run>/` (TensorBoard + config + at most the last 2 MiB of the training log + failure resources when available) |
+## Response and interruptions
 
-Never weaken gates, add `gpu_frac=1`, substitute another revision, or automatically
-repair Git. Unknown API/network states fail closed.
+Exit 0 means planned or handed off, **not training success**. For a plan, report
+snapshot and commit. For handoff, report config, run identity, instance ID,
+offer/actual price, pinned commit, TensorBoard URL, `s3://nano-pi0/checkpoints/<run>/`,
+`s3://nano-pi0/runs/<run>/`, and local log paths. Return without polling training.
 
-## Stages owned by the helper
+On blocked (1), invalid CLI (2), interruption (130), or harness abort, report the
+stage, known rental/cleanup status, and saved iteration directory
+`.vast-train-local/runs/<config-stem>/<iteration-id>/`. Diagnostics include
+`driver.log`, `events.jsonl`, `supervisor.log`, `summary.txt` and
+`combos/0000/attempt-*/`. Do not claim removal without verification. Use
+`/vast-status` for local evidence; `/vast-recover` and `/vast-stop` require
+explicit operator requests and the exact iteration directory.
 
-1. Git preflight, config snapshot, and config validation under the local iteration
-   directory `.vast-train-local/runs/<config-stem>/<iteration-id>/`.
-2. Local command/AWS/S3 preflight and dataset source check.
-3. Offer search/ranking, exact-label create with durable receipt, hardware and
-   network gates. Before training launch intent, only the exact provisional
-   rental may be destroyed and retried within the three-attempt cap.
-4. Remote clone/pin, `uv sync --locked`, CUDA/imports/EGL/LIBERO checks, config and
-   secrets transfer, dataset sync/verification, pinned VLM snapshot download.
-5. Start the detached local watcher. Require initialization, a live process and
-   the watcher lock before recording launch intent.
-6. Launch TensorBoard, training (`scripts/train.py --config ...`), and periodic
-   S3 backup in remote tmux sessions. After launch intent only the watcher may
-   destroy the instance, and only after observing a remote terminal marker.
-7. Handoff requires live training, working local TensorBoard forwarding, a backup
-   heartbeat and successful sync each ≤300 seconds old, and a live watcher that
-   observed training. The watcher owns instance destruction and `report.txt`.
-   On success it waits up to 900 seconds for final sync, checks the run ID and
-   final step, streams the S3 checkpoint and config to compare SHA-256 digests
-   with the remote originals, and verifies TensorBoard scalars. Verification
-   failure leaves the rental running for recovery unless the operator explicitly
-   set `DESTROY_ON_BACKUP_FAILURE=yes`.
-
-Run the foreground driver with a bounded timeout appropriate to setup. Do not
-suppress stdout/stderr. Exit 0 means planned or handed off, not training success;
-1 blocked, 2 invalid CLI, 130 interrupted. If interrupted, report the saved
-iteration directory and diagnostics; do not start a duplicate rental.
-
-## Response
-
-After successful handoff, report: config path and run identity, instance ID,
-offer/actual price, pinned commit, TensorBoard URL, S3 prefixes, and local log
-paths. Then return without polling training. On failure, report the blocked
-stage and local diagnostic/log paths. Never print secrets, credentials,
-`instance.json`, `known_hosts`, setup env values, or presigned URLs. Do not commit
-generated state under `.vast-train-local/`.
+Never print secrets, credentials, `instance.json`, `known_hosts`, setup env
+values, or presigned URLs. Never commit `.vast-train-local/`.

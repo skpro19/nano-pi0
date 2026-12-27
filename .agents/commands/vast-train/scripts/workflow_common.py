@@ -30,7 +30,6 @@ GIT_URL = "https://github.com/skpro19/nano-pi0.git"
 DEFAULT_BRANCH = "main"
 LIBERO_URL = "https://github.com/Lifelong-Robot-Learning/LIBERO.git"
 LIBERO_COMMIT = "8f1084e3132a39270c3a13ebe37270a43ece2a01"
-MAX_PRICE = 0.80
 HEARTBEAT_SECONDS = 30
 
 
@@ -50,8 +49,22 @@ def digest(path: Path) -> str:
     return checksum.hexdigest()
 
 
+def format_duration(seconds: float) -> str:
+    """Keep short timings precise and long waits easy to read."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {seconds:02d}s"
+    return f"{minutes}m {seconds:02d}s"
+
+
 def redact(text: str) -> str:
-    text = re.sub(r"https?://[^\s\"'<>]*\?[^\s\"'<>]*", "[redacted URL]", text)
+    """Strip signed URLs, authorization headers and known credentials before display or logging."""
+    text = re.sub(r"(?i)https?://[^\s\"'<>]*\?[^\s\"'<>]*", "[redacted URL]", text)
+    text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)[^\r\n\"']+", r"\1[redacted]", text)
+    text = re.sub(r"\bhf_[A-Za-z0-9_]{8,}\b", "[redacted]", text)
     text = re.sub(
         r"(?i)((?:AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
         r"HUGGING_FACE_HUB_TOKEN|jupyter_token)[\"']?\s*[=:]\s*[\"']?)[^\s,\"']+",
@@ -72,7 +85,7 @@ def safe_value(value: object) -> object:
     if isinstance(value, dict):
         return {key: "[redacted]" if re.fullmatch(
             r"(?i)AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
-            r"HUGGING_FACE_HUB_TOKEN|jupyter_token", key)
+            r"HUGGING_FACE_HUB_TOKEN|jupyter_token|authorization", key)
                 else safe_value(item) for key, item in value.items()}
     return value
 
@@ -118,9 +131,14 @@ def lock(path: Path) -> Iterator[None]:
         yield
 
 
-def capture_command(*, args: list[str], timeout: float, input_text: str | None,
-                    env: dict | None, on_output: Callable[[str], None] | None,
-                    on_heartbeat: Callable[[], None] | None = None) -> subprocess.CompletedProcess:
+def capture_command(
+    *,
+    args: list[str],
+    timeout: float,
+    input_text: str | None,
+    env: dict | None,
+    on_output: Callable[[str], None] | None,
+    on_heartbeat: Callable[[], None] | None = None) -> subprocess.CompletedProcess:
     """Stream complete lines safely, while retaining separate parseable outputs.
 
     Anonymous mode-600 temporary files avoid pipe deadlocks and keep sensitive
@@ -165,11 +183,19 @@ def capture_command(*, args: list[str], timeout: float, input_text: str | None,
                 time.sleep(0.1)
         finally:
             if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                # The isolated create helper has its own transport timeout. Killing it
+                # after acceptance can lose the only receipt the supervisor can trust.
+                if args[:2] == [sys.executable, str(HELPERS / 'create_request.py')]:
+                    try:
+                        process.wait(timeout=max(0, timeout - (time.monotonic() - started)))
+                    except subprocess.TimeoutExpired:
+                        pass  # Keep writing the receipt independently of the driver.
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
             drain(final=True)
         output = os.pread(stdout.fileno(), os.fstat(stdout.fileno()).st_size, 0).decode(errors="replace")
         errors = os.pread(stderr.fileno(), os.fstat(stderr.fileno()).st_size, 0).decode(errors="replace")
@@ -181,16 +207,42 @@ class Journal:
         self.directory = directory
         self.started = time.monotonic()
         self.stage = "initializing"
+        self.stage_started = None
+        self.supervisor = None
+
+    def require_supervisor(self) -> None:
+        """Stop provisioning if the independent cleanup process has exited."""
+        if self.supervisor is not None and self.supervisor.poll() is not None:
+            raise Blocked('Provisioning supervisor exited; see supervisor.log')
 
     def progress(self, *, text: str) -> None:
+        """Keep stdout available for the final workflow summary."""
         elapsed = int(time.monotonic() - self.started)
-        print(f"[{elapsed // 60:02d}:{elapsed % 60:02d}] {redact(text)}", file=sys.stderr, flush=True)
+        minutes, seconds = divmod(elapsed, 60)
+        print(f"[{minutes:02d}:{seconds:02d}] {redact(text)}", file=sys.stderr, flush=True)
+
+    def finish_stage(self, *, outcome: str = "Finished") -> None:
+        """Report a stage once, including the last stage before a terminal event."""
+        if self.stage_started is None:
+            return
+        duration = format_duration(time.monotonic() - self.stage_started)
+        self.stage_started = None
+        message = f"{outcome}: {self.stage} ({duration})"
+        self.log(text=message)
+        self.progress(text=message)
 
     def set_stage(self, *, text: str) -> None:
-        self.stage = text
-        self.progress(text=text)
+        """Time each stage independently of the overall workflow clock."""
+        self.finish_stage()
+        self.stage = redact(text)
+        self.stage_started = time.monotonic()
+        self.log(text=f"Starting: {self.stage}")
+        self.progress(text=f"Starting: {self.stage}")
 
     def event(self, *, kind: str, **fields) -> None:
+        """Persist a sanitized event and close the active stage on driver exit."""
+        if kind in {"driver_finished", "driver_interrupted", "driver_blocked"}:
+            self.finish_stage(outcome=kind.removeprefix("driver_").capitalize())
         record = {"time": now(), "kind": kind, **fields}
         # Sanitize values before serialization so redaction cannot corrupt JSONL.
         text = json.dumps(safe_value(record), sort_keys=True)
@@ -207,47 +259,69 @@ class Journal:
         with (self.directory / "driver.log").open("a") as file:
             file.write(f"[{now()}] {redact(text)}\n")
 
-    def run(self, *, args: list[str], timeout: float = 60, input_text: str | None = None,
-            log_path: Path | None = None, check: bool = True, sensitive: bool = False,
-            env: dict | None = None) -> subprocess.CompletedProcess:
-        # Never log arguments: remote scripts may contain credentials or signed URLs.
+    def run(
+        self,
+        *,
+        args: list[str],
+        timeout: float = 60,
+        input_text: str | None = None,
+        log_path: Path | None = None,
+        check: bool = True,
+        sensitive: bool = False,
+        env: dict | None = None,
+        description: str | None = None,
+        console_output: bool = True) -> subprocess.CompletedProcess:
+        """Stream logged output unless local-only; sensitive output never leaves capture."""
+        self.require_supervisor()
+        # Never derive the description from argv or stdin; both may contain secrets.
         started = time.monotonic()
-        command = Path(args[0]).name
+        command = redact(description or Path(args[0]).name)
         self.log(text=f"command started: {command}; timeout={timeout}s")
-        self.progress(text=f"{self.stage}: {command} started (timeout {timeout:g}s)")
+        self.progress(text=f"{command} started (timeout {format_duration(timeout)})")
         output_file = None
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             output_file = log_path.open("a")
-            output_file.write(f"[{now()}] {Path(args[0]).name}: started\n")
+            output_file.write(f"[{now()}] {command}: started\n")
             output_file.flush()
 
         def record_output(text: str) -> None:
-            output_file.write(f"[{now()}] {redact(text)}")
+            clean = redact(text)
+            output_file.write(f"[{now()}] {clean}")
             output_file.flush()
-            print(redact(text), end="", file=sys.stderr, flush=True)
+            if console_output:
+                print(clean, end="", file=sys.stderr, flush=True)
+
+        def heartbeat() -> None:
+            self.require_supervisor()
+            elapsed = format_duration(time.monotonic() - started)
+            self.progress(text=f"Still waiting for {command} ({elapsed} elapsed)")
 
         try:
             result = capture_command(args=args, timeout=timeout, input_text=input_text, env=env,
                                      on_output=record_output if output_file is not None and not sensitive else None,
-                                     on_heartbeat=lambda: self.progress(
-                                         text=f"{self.stage}: waiting for {command} ({time.monotonic() - started:.0f}s elapsed)"))
+                                     on_heartbeat=heartbeat)
             if output_file is not None:
                 if sensitive:
                     output_file.write("[sensitive output omitted]\n")
-                output_file.write(f"[{now()}] {Path(args[0]).name}: rc={result.returncode}\n")
-        except (OSError, subprocess.TimeoutExpired) as error:
-            self.log(text=f"command unavailable/timed out: {Path(args[0]).name}")
+                output_file.write(f"[{now()}] {command}: rc={result.returncode}\n")
+        except (OSError, subprocess.TimeoutExpired):
+            elapsed = format_duration(time.monotonic() - started)
+            message = f"{command} unavailable/timed out after {elapsed}"
+            self.log(text=message)
+            self.progress(text=message)
             if output_file is not None:
-                output_file.write(f"[{now()}] {Path(args[0]).name}: unavailable/timed out\n")
-            raise Blocked(f"{Path(args[0]).name} unavailable/timed out; external state is unknown") from error
+                output_file.write(f"[{now()}] {message}\n")
+            # TimeoutExpired includes the full command in its traceback.
+            raise Blocked(f"{message}; external state is unknown") from None
         finally:
             if output_file is not None:
                 output_file.close()
-        self.log(text=f"command finished: {Path(args[0]).name}; rc={result.returncode}; elapsed={time.monotonic() - started:.1f}s")
-        self.progress(text=f"{self.stage}: {command} finished (exit {result.returncode}, {time.monotonic() - started:.1f}s)")
+        elapsed = format_duration(time.monotonic() - started)
+        self.log(text=f"command finished: {command}; rc={result.returncode}; elapsed={elapsed}")
+        self.progress(text=f"{command} finished (exit {result.returncode}, {elapsed})")
         if check and result.returncode:
-            raise Blocked(f"{Path(args[0]).name} failed (exit {result.returncode}); see local logs")
+            raise Blocked(f"{command} failed (exit {result.returncode}); see local logs")
         return result
 
 
@@ -259,7 +333,8 @@ def load_vast_key(journal: Journal) -> None:
     if not key and (REPO / ".env").is_file():
         result = journal.run(
             args=["bash", "-c", 'source "$1" >/dev/null 2>&1 || exit 1; printf "%s" "${VAST_API_KEY:-}"',
-                  "vast-key", str(REPO / ".env")], sensitive=True, timeout=5)
+                  "vast-key", str(REPO / ".env")], sensitive=True, timeout=5,
+            description="Read local Vast credentials")
         key = result.stdout.strip()
     if not key or any(character.isspace() for character in key):
         raise Blocked("VAST_API_KEY is missing/invalid in environment, CLI config, or .env")
@@ -273,7 +348,7 @@ def load_hf_token(journal: Journal) -> str:
         result = journal.run(
             args=["bash", "-c", 'source "$1" >/dev/null 2>&1 || exit 1; '
                   'printf "%s" "${HF_TOKEN_TRANSFER:-}"', "hf-token", str(REPO / ".env")],
-            sensitive=True, timeout=5)
+            sensitive=True, timeout=5, description="Read local Hugging Face credentials")
         token = result.stdout.strip()
     if not token or any(character.isspace() for character in token):
         raise Blocked("HF_TOKEN_TRANSFER is missing/invalid in environment or .env")
@@ -282,7 +357,8 @@ def load_hf_token(journal: Journal) -> str:
 
 def instances(journal: Journal) -> list[dict]:
     load_vast_key(journal)
-    result = journal.run(args=["vastai", "show", "instances", "--raw"], sensitive=True)
+    result = journal.run(args=["vastai", "show", "instances", "--raw"], sensitive=True,
+                         description="Check Vast instance status")
     try:
         records = json.loads(result.stdout)
         if not isinstance(records, list) or any(
@@ -324,7 +400,8 @@ def git_preflight(*, journal: Journal, expected: str | None = None,
             "--remote-url", GIT_URL]
     if expected is not None:
         args += ["--expected-commit", expected]
-    result = journal.run(args=args, timeout=120, log_path=journal.directory / "preflight.log")
+    result = journal.run(args=args, timeout=120, log_path=journal.directory / "preflight.log",
+                         description="Verify the selected Git branch and commit", console_output=False)
     sha = result.stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
         raise Blocked("Git preflight returned an invalid commit")

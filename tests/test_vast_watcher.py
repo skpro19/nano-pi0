@@ -15,7 +15,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import setup_run
-from workflow_common import Blocked, digest
+import training_control
+from workflow_common import Blocked, digest, lock, write_json
 
 handoff = importlib.import_module("check-handoff")
 
@@ -95,6 +96,41 @@ esac
 ''')
             self.assertEqual(watcher.wait(timeout=5), 0)
             self.assertIn("final_cleanup_status: dry_run", (self.root / "report.txt").read_text())
+        finally:
+            watcher.kill()
+            watcher.wait()
+
+    def test_abandoned_launch_needs_both_locks_and_no_runner_evidence(self):
+        """Simulate a killed driver before dispatch, without an SSH server or rental."""
+        script = self.script.read_text()
+        reconcile = script[script.index('reconcile_unstarted_launch() ('):script.index('wait_for_backup_final() {')]
+        state = {'training_launch_requested': True, 'instance_id': 123, 'status': 'awaiting_handoff',
+                 'run': {'instance_id': 123, 'label': 'test'}}
+        write_json(path=self.root / 'state.json', value=state)
+        command = reconcile + '''
+ITERATION_DIR=$TEST_ROOT REMOTE_STATE=$TEST_ROOT INSTANCE_ID=123 INSTANCE_LABEL=test
+ssh_remote() { bash -c "$1"; }
+reconcile_unstarted_launch
+'''
+        def check():
+            return subprocess.run(['bash', '-c', command], timeout=3).returncode
+
+        with lock(self.root / 'driver.lock'):
+            self.assertNotEqual(check(), 0)
+        for name in ('runner-requested', 'run-status', 'completed', 'train-pane', 'runner-pid'):
+            marker = self.root / name
+            marker.touch()
+            self.assertNotEqual(check(), 0)
+            self.assertFalse((self.root / 'failed').exists())
+            marker.unlink()
+        self.assertEqual(check(), 0)
+        self.assertTrue((self.root / 'failed').exists())
+
+    def test_live_watcher_control_checks_lock_identity(self):
+        watcher = setup_run.ensure_watcher(journal=mock.Mock(), state=self.state)
+        try:
+            self.assertEqual(training_control.watcher_status(directory=self.root, identity=123), 'live')
+            self.assertEqual(training_control.watcher_status(directory=self.root, identity=124), 'unknown')
         finally:
             watcher.kill()
             watcher.wait()

@@ -6,6 +6,7 @@ Exit 0 means planned or handed off, 1 blocked, 2 invalid input, 130 interrupted.
 """
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -23,6 +24,7 @@ from workflow_common import (
 )
 from provision import cleanup_unlaunched, local_preflight, provision
 from setup_run import handoff, launch, setup
+from supervisor import check_previous, start_supervisor
 
 sys.path.insert(0, str(REPO))
 from nano_pi0.training.config import load_config
@@ -159,6 +161,7 @@ def main(*, argv: list[str] | None = None) -> int:
     manifest = None
     state = None
     journal = None
+    supervisor = None
 
     def interrupted(signum: int, frame) -> None:
         raise KeyboardInterrupt
@@ -167,7 +170,8 @@ def main(*, argv: list[str] | None = None) -> int:
     try:
         directory = new_directory(source=source)
         journal = Journal(directory=directory)
-        with lock(directory / "driver.lock"):
+        with ExitStack() as locks:
+            locks.enter_context(lock(directory / "driver.lock"))
             try:
                 journal.progress(text=f"Iteration: {directory.name}\nLogs: {directory}")
                 journal.set_stage(text="Git preflight and immutable config snapshot")
@@ -178,10 +182,16 @@ def main(*, argv: list[str] | None = None) -> int:
                 if args.plan:
                     state["driver_status"] = "planned"
                     save_state(directory=directory, manifest=manifest, state=state, journal=journal)
+                    journal.finish_stage()
                     print(Path(directory / "summary.txt").read_text(), flush=True)
                     return 0
+                # Serialize the prior-run check and all fresh rental requests across configs.
+                locks.enter_context(lock(ROOT.parent / "provision.lock"))
                 journal.set_stage(text="Local preflight and S3 bucket")
                 local_preflight(journal)
+                check_previous(root=ROOT, journal=journal)
+                supervisor = start_supervisor(journal)
+                journal.supervisor = supervisor
                 state["status"] = "provisioning"
                 state["driver_status"] = "running"
                 save_state(directory=directory, manifest=manifest, state=state, journal=journal)
@@ -197,6 +207,7 @@ def main(*, argv: list[str] | None = None) -> int:
                       save=lambda: save_state(directory=directory, manifest=manifest, state=state,
                                               journal=journal))
                 journal.set_stage(text="Launching training, backup, and watcher")
+                journal.require_supervisor()
                 launch(journal=journal, state=state, save=lambda: save_state(
                     directory=directory, manifest=manifest, state=state, journal=journal))
                 journal.set_stage(text="Waiting for handoff")
@@ -216,6 +227,7 @@ def main(*, argv: list[str] | None = None) -> int:
             except (Exception, KeyboardInterrupt) as error:
                 # Interruptions and unexpected setup errors also leave a billable rental.
                 was_interrupted = isinstance(error, KeyboardInterrupt)
+                journal.supervisor = None  # Cleanup must remain available after a watchdog failure.
                 cleanup_note = ""
                 if state is not None and not state.get("training_launch_requested"):
                     try:
@@ -244,6 +256,15 @@ def main(*, argv: list[str] | None = None) -> int:
     except (Blocked, OSError) as error:
         print(f"Blocked: {error}", file=sys.stderr)
         return 1
+    finally:
+        # Release driver.lock first. A slow reconciliation stays detached.
+        if supervisor is not None:
+            import subprocess
+            try:
+                if supervisor.wait(timeout=2):
+                    journal.progress(text=f"Supervisor blocked; inspect {directory / 'supervisor.log'}")
+            except subprocess.TimeoutExpired:
+                journal.progress(text=f"Supervisor still reconciling; see {directory / 'supervisor.log'}")
 
 
 if __name__ == "__main__":

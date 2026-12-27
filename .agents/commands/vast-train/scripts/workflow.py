@@ -95,6 +95,9 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
     snapshot = directory / "inputs" / f"000-{source.name}"
     atomic_write_bytes(path=snapshot, content=source.read_bytes())
     config = validate_training_config(config_path=snapshot)
+    from nano_pi0.benchmarking import candidate
+    if snapshot.read_bytes() == candidate.CONFIG.read_bytes():
+        candidate.check_policy(candidate.LOCAL_POLICY)
     manifest = {
         "version": 1,
         "id": directory.name,

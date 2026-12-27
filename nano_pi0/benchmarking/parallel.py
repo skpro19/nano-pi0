@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import multiprocessing as mp
 import random
+from time import monotonic
 import traceback
 
 import numpy as np
@@ -51,6 +52,13 @@ def _worker(connection):
             connection.send(("error", traceback.format_exc()))
 
 
+def _join_workers(*, processes, timeout):
+    """Share one shutdown deadline across the entire pool, even at width 16."""
+    deadline = monotonic() + timeout
+    for process in processes:
+        process.join(timeout=max(0, deadline - monotonic()))
+
+
 @contextmanager
 def _workers(count):
     """Spawn without inheriting CUDA state and reap all children even on a failed round."""
@@ -68,8 +76,8 @@ def _workers(count):
         yield connections
         for connection in connections:
             connection.send(None)
+        _join_workers(processes=processes, timeout=10)
         for process in processes:
-            process.join(timeout=10)
             if process.exitcode != 0:
                 raise RuntimeError(f"Rollout worker did not exit cleanly: {process.exitcode}")
     finally:
@@ -78,11 +86,12 @@ def _workers(count):
         for process in processes:
             if process.is_alive():
                 process.terminate()
+        _join_workers(processes=processes, timeout=5)
         for process in processes:
-            process.join(timeout=5)
             if process.is_alive():
                 process.kill()
-                process.join()
+        _join_workers(processes=processes, timeout=5)
+        for process in processes:
             process.close()
 
 
@@ -120,14 +129,14 @@ def _predict(*, policy, batch):
     return actions[:, :_PREFIX].detach().cpu().numpy()
 
 
-def evaluate_parallel(*, policy, jobs, settings, width, batch_size):
+def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_first=False):
     """Refill finished slots between synchronous rounds and return records in job order."""
-    if width != 4 or batch_size not in (1, 4):
-        raise ValueError("Expected width 4 and batch_size 1 or 4")
+    if width not in (1, 2, 4, 8, 16) or batch_size not in (1, width):
+        raise ValueError("Expected width 1, 2, 4, 8 or 16 and batch_size 1 or width")
     if settings["execute_action_steps"] != _PREFIX or settings["max_env_steps"] != _LIMIT:
         raise ValueError("Expected 10-action prefixes and a 300-step limit")
     jobs = list(jobs)
-    results = [None] * len(jobs)
+    results = [dict(job) for job in jobs]
     pending = iter(enumerate(jobs))
     active = {}
 
@@ -150,7 +159,7 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size):
                 kind, payload = _receive(connection=connection, job=jobs[index])
                 if kind == "done":
                     success, steps, reason = payload
-                    results[index] = {**jobs[index], "success": success, "steps": steps, "exit_reason": reason}
+                    results[index].update(success=success, steps=steps, exit_reason=reason)
                     del active[connection]
                     assign(connection)
                 else:
@@ -167,5 +176,10 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size):
                 batch = [ready[slot] for slot in slots[start:start + batch_size]]
                 prefixes.extend(_predict(policy=policy, batch=batch))
             for connection, prefix in zip(slots, prefixes, strict=True):
+                if capture_first:
+                    # Index by trial, not slot: a worker can serve several jobs.
+                    index, _ = active[connection]
+                    if "first_actions" not in results[index]:
+                        results[index]["first_actions"] = prefix.tolist()
                 connection.send(prefix)
     return results

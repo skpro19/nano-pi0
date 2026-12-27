@@ -245,6 +245,16 @@ def setup(
     if uploaded_sha256 != config_sha256:
         raise Blocked("Uploaded training configuration checksum does not match manifest")
     transfer_secrets(journal=journal, run=run)
+    # Send only the pinned policy, never the production run's mutable latest file.
+    from nano_pi0.benchmarking import candidate
+    if config_sha256 == digest(candidate.CONFIG):
+        candidate.check_policy(candidate.LOCAL_POLICY)
+        destination = str(candidate.REMOTE_POLICY)
+        journal.run(args=scp_args(run=run, source=candidate.LOCAL_POLICY, destination=destination),
+                    timeout=300, log_path=log_path, description='Upload evaluation policy')
+        command = f'test "$(sha256sum {destination} | cut -d" " -f1)" = {candidate.SHA256}'
+        journal.run(args=ssh_args(run=run, command=command), timeout=60, log_path=log_path,
+                    description='Verify evaluation policy SHA-256')
     prepare_dataset(journal=journal, run=run, directory=journal.directory, config=config)
     verify_vlm(journal=journal, run=run, revision=config["vlm"]["revision"])
     state["lease"] = allocate_lease(journal=journal, run=run)

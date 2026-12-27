@@ -12,7 +12,6 @@ import h5py
 import numpy as np
 import torch
 
-from nano_pi0.inference import predict_action_chunk
 from nano_pi0.libero_demo import DEFAULT_DEMO, resolve_model_assets, task_spec, text
 
 DEFAULT_LIBERO_CHECKOUT = Path(__file__).resolve().parents[1] / "third_party" / "LIBERO"
@@ -97,6 +96,12 @@ def open_episode(
                 del os.environ["LIBERO_CONFIG_PATH"]
             else:
                 os.environ["LIBERO_CONFIG_PATH"] = previous_config
+
+
+def predict_action_chunk(**kwargs):
+    """Keep the VLM stack out of spawned simulator-only processes."""
+    from nano_pi0.inference import predict_action_chunk as predict
+    return predict(**kwargs)
 
 
 def prepare_inputs(*, obs: dict[str, Any], instruction: str):

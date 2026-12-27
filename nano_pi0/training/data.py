@@ -84,18 +84,8 @@ def episode_split(*, train_loader, val_loader):
     return {"train": train_ids, "validation": validation_ids, "fingerprint": digest.hexdigest()}
 
 
-def loader_generators(*, train_loader, val_loader):
-    """Expose independent shuffle and worker seed streams for checkpointing."""
-    generators = {"train": train_loader.generator}
-    if isinstance(train_loader.sampler, RandomSampler):
-        generators["sampler"] = train_loader.sampler.generator
-    if val_loader is not None:
-        generators["validation"] = val_loader.generator
-    return generators
-
-
-def build_data(config, *, checkpoint=None):
-    """Build loaders with either a new split and fit or the saved preprocessing."""
+def build_data(config):
+    """Build loaders with a fresh split and normalization fitted on its train frames."""
     dataset = LiberoSpatialDataset(
         H=config["model"]["action_chunk_size"],
         task_files=dataset_paths(config["dataset"]),
@@ -103,26 +93,17 @@ def build_data(config, *, checkpoint=None):
     seed = config["seed"]
     validation = config["validation"]
     if validation["enabled"]:
-        if checkpoint is None:
-            train_set, val_set = split_episodes(
-                dataset=dataset,
-                fraction=validation["fraction"],
-                seed=seed,
-            )
-        else:
-            train_set, val_set = _partition(
-                dataset=dataset,
-                validation_episodes=set(checkpoint["episode_split"]["validation"]),
-            )
+        train_set, val_set = split_episodes(
+            dataset=dataset,
+            fraction=validation["fraction"],
+            seed=seed,
+        )
         train_indices = train_set.indices
     else:
         train_set, val_set = dataset, None
         train_indices = list(range(len(dataset)))
 
-    if checkpoint is None:
-        normalizer = fit_normalizer(dataset=dataset, sample_indices=train_indices)
-    else:
-        normalizer = Normalizer.from_state_dict(checkpoint["normalizer"])
+    normalizer = fit_normalizer(dataset=dataset, sample_indices=train_indices)
     shared = {
         "batch_size": config["batch_size"],
         "num_workers": config["num_workers"],

@@ -70,8 +70,6 @@ def validate_training_config(*, config_path: Path) -> dict:
         raise Blocked("Vast runs require checkpoint.enabled: true")
     if not config["tensorboard"]["enabled"]:
         raise Blocked("Vast runs require tensorboard.enabled: true")
-    if config["checkpoint"]["resume_from"] is not None:
-        raise Blocked("Fresh Vast runs require checkpoint.resume_from: null")
     for label, value in (
         ("checkpoint.save_dir", config["checkpoint"]["save_dir"]),
         ("tensorboard.log_dir", config["tensorboard"]["log_dir"]),

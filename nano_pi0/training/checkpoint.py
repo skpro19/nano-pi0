@@ -12,7 +12,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split, loader_generators
 
-FORMAT_VERSION = 4
+# Version 5 stores task-qualified (task, episode) split identifiers.
+FORMAT_VERSION = 5
 
 
 def _capture_generators(generators):

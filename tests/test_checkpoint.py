@@ -200,12 +200,12 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 10)
 
     def test_reject_old_checkpoint(self):
-        """Reject even a fully populated v3 checkpoint before constructing either policy."""
+        """Reject even a fully populated v4 checkpoint before constructing either policy."""
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 4)
-        state["format_version"] = 3
+        self.assertEqual(state["format_version"], 5)
+        state["format_version"] = 4
         torch.save(state, path)
         with self.assertRaisesRegex(ValueError, "format_version"):
             self.train(num_steps=2, resume=path)
@@ -215,12 +215,12 @@ class CheckpointTests(unittest.TestCase):
             policy.assert_not_called()
 
     def test_missing_policy_settings(self):
-        """Never substitute defaults for missing v4 model or dataset settings."""
+        """Never substitute defaults for missing v5 model or dataset settings."""
         path = self.root / "incomplete.pt"
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 4, "config": config}, path)
+            torch.save({"format_version": 5, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
             with self.assertRaisesRegex(ValueError, key):

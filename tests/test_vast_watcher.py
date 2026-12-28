@@ -100,6 +100,28 @@ esac
             watcher.kill()
             watcher.wait()
 
+    def test_disabled_tensorboard_watcher_still_verifies_backup(self):
+        """Report the opt-out only after the normal proof and step verification."""
+        self.setup.write_text(self.setup.read_text() + 'TB_ENABLED=no\nTB_URL=http://localhost:6006/\n')
+        self.command('ssh', '''
+case "${!#}" in
+  *COMPLETED*) echo COMPLETED=yes ;;
+  *backup-final-succeeded*) exit 0 ;;
+  *backup-final-proof*) echo proof ;;
+  *run-name*) echo run1 ;;
+  *) exit 1 ;;
+esac
+''')
+        self.command('uv', '''
+[[ $* == *"verify --run-name run1 --proof proof --expected-step 4" ]] || exit 1
+echo '{"checkpoints":"verified","tensorboard":"not_applicable: TensorBoard disabled"}'
+''')
+        subprocess.run(['bash', str(self.script), str(self.root)], check=True, timeout=5, capture_output=True)
+        report = (self.root / 'report.txt').read_text()
+        self.assertIn('tensorboard_url: disabled', report)
+        self.assertIn('tensorboard_verification: not_applicable: TensorBoard disabled', report)
+        self.assertIn('final_cleanup_status: dry_run', report)
+
     def test_abandoned_launch_needs_both_locks_and_no_runner_evidence(self):
         """Simulate a killed driver before dispatch, without an SSH server or rental."""
         script = self.script.read_text()
@@ -154,14 +176,24 @@ reconcile_unstarted_launch
         for name in ("backup-running", "backup-artifact-ready", "backup-last-succeeded", "backup-heartbeat"):
             (self.root / name).touch()
 
-        def status():
+        def status(settings):
             with mock.patch.object(handoff, "watcher_condition", return_value={"status": "passed"}):
-                return handoff.check_once(run_dir=self.root, config=config,
+                return handoff.check_once(run_dir=self.root, config=settings,
                                           deadline=handoff.Deadline(seconds=5))["status"]
 
-        self.assertEqual(status(), "ready")
-        for name in ("backup-heartbeat", "backup-last-succeeded"):
-            old = time.time() - 301
-            os.utime(self.root / name, (old, old))
-            self.assertEqual(status(), "not_ready")
-            (self.root / name).touch()
+        self.assertEqual(status(config), "ready")
+        self.command('curl', 'exit 1')
+        self.assertEqual(status(config), 'not_ready')
+        with self.assertRaisesRegex(ValueError, 'TB_SESSION'):
+            handoff.load_setup(run_dir=self.root, deadline=handoff.Deadline(seconds=5))
+        self.setup.write_text(self.setup.read_text() + f'TB_ENABLED=no\nREMOTE_STATE={self.root}\n')
+        disabled = handoff.load_setup(run_dir=self.root, deadline=handoff.Deadline(seconds=5))
+        with mock.patch.object(handoff, 'command_condition', side_effect=AssertionError):
+            self.assertEqual(status(disabled), 'ready')
+        self.command('curl', 'exit 0')
+        for settings in (config, disabled):
+            for name in ("backup-heartbeat", "backup-last-succeeded"):
+                old = time.time() - 301
+                os.utime(self.root / name, (old, old))
+                self.assertEqual(status(settings), "not_ready")
+                (self.root / name).touch()

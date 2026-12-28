@@ -14,7 +14,7 @@ import time
 from workflow_common import (
     BUCKET, CHECKPOINT_BASE, DATASET_PATH, HEARTBEAT_SECONDS, HELPERS, LIBERO_COMMIT, LIBERO_URL,
     PROFILE, REGION, REPO, RUNS_BASE, Blocked, Journal, atomic_write, digest,
-    load_hf_token, scp_args, ssh_args, write_env, write_json,
+    load_hf_token, load_wandb_key, scp_args, ssh_args, write_env, write_json,
 )
 
 sys.path.insert(0, str(REPO))
@@ -81,8 +81,9 @@ def upload_dataset(
                 description="Upload dataset manifest to S3", console_output=False)
 
 
-def transfer_secrets(*, journal: Journal, run: dict) -> None:
+def transfer_secrets(*, journal: Journal, run: dict, wandb_enabled: bool) -> None:
     """Transfer private credential files without recording their contents or command output."""
+    wandb_key = load_wandb_key() if wandb_enabled else None
     exported = journal.run(args=["aws", "configure", "export-credentials", "--profile", PROFILE,
                                  "--format", "env-no-export"], sensitive=True,
                            description="Export AWS credentials").stdout
@@ -117,6 +118,10 @@ def transfer_secrets(*, journal: Journal, run: dict) -> None:
              destination="/workspace/nano-pi0/.vast-train/s3-env.env", service="AWS")
     transfer(text=f"HF_TOKEN={shlex.quote(token)}\n",
              destination="/workspace/nano-pi0/.vast-train/hf.env", service="Hugging Face")
+    if wandb_key:
+        # The runner reads this file as data, never as executable shell syntax.
+        transfer(text=wandb_key + "\n", destination="/workspace/nano-pi0/.vast-train/wandb.key",
+                 service="W&B")
 
 
 def prepare_dataset(*, journal: Journal, run: dict, directory: Path, config: dict) -> None:
@@ -252,7 +257,11 @@ def setup(
     uploaded_sha256 = uploaded.stdout.split()[0] if uploaded.stdout.split() else ""
     if uploaded_sha256 != config_sha256:
         raise Blocked("Uploaded training configuration checksum does not match manifest")
-    transfer_secrets(journal=journal, run=run)
+    # Dataloader suites always use their per-case dashboard; evaluation has none.
+    state["tensorboard_enabled"] = dataloader_suite or (
+        not evaluation_only and config["tensorboard"]["enabled"])
+    state["wandb_enabled"] = not (evaluation_only or dataloader_suite) and config["wandb"]["enabled"]
+    transfer_secrets(journal=journal, run=run, wandb_enabled=state["wandb_enabled"])
     # Send only the pinned policy, never the production run's mutable latest file.
     from nano_pi0.benchmarking import candidate
     if config_sha256 == digest(candidate.CONFIG):
@@ -296,7 +305,8 @@ def setup(
         "REMOTE_STATE": "/workspace/nano-pi0/.vast-train/state",
         "TRAIN_SESSION": "train", **state["lease"],
     }
-    values["TB_URL"] = f"http://localhost:{values['TB_PORT']}/"
+    values["TB_ENABLED"] = "yes" if state["tensorboard_enabled"] else "no"
+    values["TB_URL"] = f"http://localhost:{values['TB_PORT']}/" if state["tensorboard_enabled"] else "disabled"
     write_env(path=run_dir / "setup.env", values=values)
     state["setup_sha256"] = digest(run_dir / "setup.env")
     watcher = run_dir / "watcher.sh"
@@ -321,6 +331,8 @@ def ensure_forwarding(*, journal: Journal, state: dict) -> None:
         (lease["TB_SESSION"], base[:-1] + ["-o", "ExitOnForwardFailure=yes", "-N", "-L",
                                          f"{lease['TB_PORT']}:127.0.0.1:6006", base[-1]]),
     ):
+        if session == lease["TB_SESSION"] and not state["tensorboard_enabled"]:
+            continue
         result = journal.run(args=["tmux", "has-session", "-t", "=" + session], check=False,
                              description=f"Check local session {session}")
         if result.returncode:
@@ -378,6 +390,10 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
     script = (HELPERS / "start-services.sh").read_text()
     watcher = ensure_watcher(journal=journal, state=state)
     try:
+        # Pass only dashboard flags, never credentials, through the launch script.
+        wandb_enabled = "yes" if state["wandb_enabled"] else "no"
+        tb_enabled = "yes" if state["tensorboard_enabled"] else "no"
+        script = f"WANDB_ENABLED={wandb_enabled}\nTB_ENABLED={tb_enabled}\n" + script
         journal.require_supervisor()
         if watcher.poll() is not None:
             raise Blocked("Watcher exited before launch")

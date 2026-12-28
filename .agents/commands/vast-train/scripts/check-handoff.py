@@ -21,7 +21,7 @@ import time
 SETUP_KEYS = (
     "INSTANCE_ID", "SSH_HOST", "SSH_PORT", "SSH_KNOWN_HOSTS", "TB_URL",
     "TB_SESSION", "WATCHER_PID", "REMOTE_PROJECT", "REMOTE_STATE",
-    "TRAIN_SESSION", "REPO", "EVALUATION_ONLY",
+    "TRAIN_SESSION", "REPO", "EVALUATION_ONLY", "TB_ENABLED",
 )
 REMOTE_KEYS = (
     "run_status", "run_name", "completed", "failed", "train_session", "backup_session",
@@ -55,15 +55,18 @@ def load_setup(*, run_dir: Path, deadline: Deadline) -> dict[str, str]:
     if result.returncode or len(values) != len(SETUP_KEYS) + 1:
         raise ValueError("Could not read trusted setup.env")
     config = dict(zip(SETUP_KEYS, values[:-1]))
-    for key in ("INSTANCE_ID", "SSH_HOST", "SSH_PORT", "TB_URL", "TB_SESSION"):
+    for key in ("INSTANCE_ID", "SSH_HOST", "SSH_PORT"):
         if not config[key]:
             raise ValueError(f"Missing {key} in setup.env")
     if not config["INSTANCE_ID"].isdigit() or not config["SSH_PORT"].isdigit():
         raise ValueError("Instance ID and SSH port must be numeric")
     if not 1 <= int(config["SSH_PORT"]) <= 65535:
         raise ValueError("Invalid SSH port")
-    if not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]+/", config["TB_URL"]):
-        raise ValueError("TB_URL must be the recorded local HTTP forwarding URL")
+    if config["TB_ENABLED"] != "no":
+        if not config["TB_SESSION"]:
+            raise ValueError("Missing TB_SESSION in setup.env")
+        if not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]+/", config["TB_URL"]):
+            raise ValueError("TB_URL must be the recorded local HTTP forwarding URL")
     if not re.fullmatch(r"[a-zA-Z0-9.-]+", config["SSH_HOST"]):
         raise ValueError("Invalid SSH host")
     return config
@@ -120,12 +123,16 @@ def command_condition(*, deadline: Deadline, args: list[str], detail: str) -> di
 
 
 def check_once(*, run_dir: Path, config: dict[str, str], deadline: Deadline) -> dict:
+    """Require all live services and backup markers applicable to this run."""
     checks = {"watcher": watcher_condition(run_dir=run_dir, config=config)}
     if config.get("EVALUATION_ONLY") == "yes":
         checks["tb_forward"] = condition(
             status="passed", detail="TensorBoard forwarding not required for evaluation-only run")
         checks["tensorboard"] = condition(
             status="passed", detail="Evaluation-only run has no TensorBoard metrics")
+    elif config.get("TB_ENABLED") == "no":
+        checks["tb_forward"] = condition(status="passed", detail="TensorBoard forwarding disabled")
+        checks["tensorboard"] = condition(status="passed", detail="TensorBoard disabled for training")
     else:
         checks["tb_forward"] = command_condition(
             deadline=deadline, args=["tmux", "has-session", "-t", "=" + config["TB_SESSION"]],

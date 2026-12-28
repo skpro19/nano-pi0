@@ -28,6 +28,7 @@ from supervisor import check_previous, start_supervisor
 
 sys.path.insert(0, str(REPO))
 from nano_pi0.benchmarking import dataloader, evaluation
+from nano_pi0.training.checkpoint import FORMAT_VERSION
 from nano_pi0.training.config import load_config
 
 ROOT = REPO / ".vast-train-local/runs"
@@ -62,6 +63,7 @@ def new_directory(*, source: Path, root: Path | None = None) -> Path:
 
 
 def validate_training_config(*, config_path: Path) -> dict:
+    """Validate the uploaded snapshot against its exact remote entrypoint."""
     if dataloader.is_dataloader_config(path=config_path):
         try:
             config = dataloader.load_dataloader_config(path=config_path)
@@ -101,8 +103,11 @@ def validate_training_config(*, config_path: Path) -> dict:
         raise Blocked("vlm.revision must be a full lowercase 40-character commit SHA")
     if not config["checkpoint"]["enabled"]:
         raise Blocked("Vast runs require checkpoint.enabled: true")
-    if not config["tensorboard"]["enabled"]:
-        raise Blocked("Vast runs require tensorboard.enabled: true")
+    # Only the dedicated benchmark entrypoints depend on TensorBoard artifacts.
+    if not config["tensorboard"]["enabled"] and any(
+            config_path.read_bytes() == (REPO / "configs" / filename).read_bytes()
+            for filename in ("benchmark-rollouts.yaml", "benchmark-followup.yaml")):
+        raise Blocked("Vast benchmarks require tensorboard.enabled: true")
     if config["dataset"]["root"] != DATASET_PATH:
         raise Blocked(
             f"Vast runs transfer only {DATASET_PATH}; dataset.root is {config['dataset']['root']!r}"
@@ -120,6 +125,20 @@ def validate_training_config(*, config_path: Path) -> dict:
     return config
 
 
+def check_benchmark_pin(sha256: str) -> None:
+    """Block verified v8 artifacts even when evaluation inputs exist only on S3."""
+    v8_pins = {
+        "e27c6c38466f7de8fa85feaa0f070c19754e10d1f7eadd188b8273ff7fbd938f",  # best
+        "09b35b04a8a1ea62a6e7dcff9ef077dfab6a207961639a8911e485b425a0ab7d",  # best_validation
+        "b1ebea4b50d482df2244e835ce78bc7cd5bb1ccfb9ad0a85049ae4f4f0ca88c2",  # latest
+        "69ef42844400df41f667aa09ef19a11e80d06b11fc0f1f75fe6a69439d8ff349",  # follow-up
+    }
+    if FORMAT_VERSION != 8 and sha256 in v8_pins:
+        raise Blocked(
+            f"Pinned benchmark checkpoint {sha256} has format_version 8; expected {FORMAT_VERSION}"
+        )
+
+
 def create_iteration(*, directory: Path, source: Path, journal: Journal,
                      expected_commit: str | None, branch: str) -> tuple[dict, dict, dict]:
     commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
@@ -127,7 +146,11 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
     atomic_write_bytes(path=snapshot, content=source.read_bytes())
     config = validate_training_config(config_path=snapshot)
     from nano_pi0.benchmarking import candidate
-    if snapshot.read_bytes() == candidate.CONFIG.read_bytes():
+    if config.get("kind") == "evaluation":
+        for checkpoint in config["checkpoints"]:
+            check_benchmark_pin(checkpoint["sha256"])
+    elif snapshot.read_bytes() == candidate.CONFIG.read_bytes():
+        check_benchmark_pin(candidate.SHA256)
         candidate.check_policy(candidate.LOCAL_POLICY)
     manifest = {
         "version": 1,
@@ -170,7 +193,7 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
         run = state["run"]
         rows.append(f"Offer price: ${run.get('offer', {}).get('dph_total', 'unknown')}/h; "
                     f"actual: ${run.get('actual_price', 'unknown')}/h")
-    if dashboard is not None:
+    if dashboard is not None and state["tensorboard_enabled"]:
         rows.append(f"TensorBoard: http://localhost:{dashboard}/")
     run_name = state.get("remote_run_name")
     if run_name:

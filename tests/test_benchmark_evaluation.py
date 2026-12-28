@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 8,
+        "format_version": 9,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
@@ -48,6 +48,9 @@ def _state(*, config, step=9200, shift=0.0):
             "dataset": config["dataset"],
             "model": config["model"],
             "vlm": config["vlm"],
+            "log_every_n_steps": 10,
+            "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
+            "wandb": {"enabled": True, "project": "nano-pi0"},
             "rollout": {
                 **config["rollout"],
                 "enabled": True,
@@ -718,6 +721,8 @@ class EvaluationStartServicesTests(unittest.TestCase):
                 os.environ,
                 PATH=f"{bin_dir}:{os.environ['PATH']}",
                 TMUX_STATE=str(tmux_state),
+                TB_ENABLED="no",
+                WANDB_ENABLED="no",
             )
             result = __import__("subprocess").run(
                 ["bash", str(script_path)],

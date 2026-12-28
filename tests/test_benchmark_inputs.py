@@ -22,6 +22,9 @@ def _config():
             "action_expert": {"d_model": 4, "nhead": 2, "num_layers": 1},
         },
         "vlm": {"revision": "rev"},
+        "log_every_n_steps": 10,
+        "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
+        "wandb": {"enabled": True, "project": "nano-pi0"},
         "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},
         "rollout": {
             "enabled": True,
@@ -40,7 +43,7 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
         "decoder.bias": torch.ones(2) + shift,
     }
     return {
-        "format_version": 8,
+        "format_version": 9,
         "run_id": run_id,
         "global_step": step,
         "val_loss": 0.47,
@@ -108,7 +111,7 @@ class CheckpointInputTests(unittest.TestCase):
 
     def test_inspect_rejects_older_format_before_schema_use(self):
         state = _checkpoint()
-        state["format_version"] = 7
+        state["format_version"] = 8
         with TemporaryDirectory() as root:
             path = self._write(root=root, name="old.pt", state=state)
             with self.assertRaisesRegex(ValueError, "Unsupported checkpoint format"):

@@ -52,10 +52,13 @@ on a slow one.
 - Require pinned CUDA/EGL/LIBERO setup, private credential transfer, dataset
   size/SHA-256 verification via `s3://nano-pi0/datasets/libero_spatial/`, and
   verified pinned SmolVLM2 prefetch before launch.
+- W&B-enabled training requires `WANDB_API_KEY` in the local environment or `.env`.
+  Never print the key or put it in a training config.
 - After durable launch intent **only the training watcher** may destroy, and only
-  after a remote terminal marker. Handoff requires live training, local TensorBoard,
-  fresh backup heartbeat and sync (≤300s), and live watcher observation. The watcher
-  owns `report.txt`, final sync (≤900s), run/step, S3 SHA-256 and scalar verification.
+  after a remote terminal marker. Handoff requires live training, local TensorBoard
+  when enabled, fresh backup heartbeat and sync (≤300s), and live watcher observation.
+  The watcher owns `report.txt`, final sync (≤900s), run/step, S3 SHA-256 checks
+  (including the native W&B transaction when enabled) and any TensorBoard scalar checks.
   Failed success verification retains the rental unless the operator explicitly
   set `DESTROY_ON_BACKUP_FAILURE=yes`.
 
@@ -63,7 +66,7 @@ on a slow one.
 
 Exit 0 means planned or handed off, **not training success**. For a plan, report
 snapshot and commit. For handoff, report config, run identity, instance ID,
-offer/actual price, pinned commit, TensorBoard URL, `s3://nano-pi0/checkpoints/<run>/`,
+offer/actual price, pinned commit, TensorBoard URL if enabled, `s3://nano-pi0/checkpoints/<run>/`,
 `s3://nano-pi0/runs/<run>/`, and local log paths. Return without polling training.
 
 On blocked (1), invalid CLI (2), interruption (130), or harness abort, report the

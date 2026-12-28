@@ -20,6 +20,7 @@ from nano_pi0.training.engine import train_step, validate
 from nano_pi0.training.logging import log_summary, tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.metrics import EpochMSE
+from nano_pi0.training.tracking import wandb_writer
 
 
 def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
@@ -40,7 +41,6 @@ def train(*, config_path=CONFIG_PATH):
 def run_training(*, config, device):
     """Run one fresh experiment until the configured optimizer step."""
     validation = config["validation"]
-    logging = config["tensorboard"]
     random.seed(config["seed"])
     np.random.seed(config["seed"] % (2**32))
     torch.manual_seed(config["seed"])
@@ -60,12 +60,16 @@ def run_training(*, config, device):
     train_metric = EpochMSE(device)
     iterator = None
     training_seconds = 0.0
-    log_interval = logging["log_every_n_steps"]
-    with tensorboard_writer(
-        settings=logging,
-        has_validation=val_loader is not None,
-        run_id=run.run_id,
-    ) as writer:
+    log_interval = config["log_every_n_steps"]
+    with (
+        tensorboard_writer(
+            settings=config["tensorboard"],
+            has_validation=val_loader is not None,
+            run_id=run.run_id,
+        ) as tensorboard,
+        wandb_writer(config=config, run_id=run.run_id, tensorboard=tensorboard) as tracking,
+    ):
+        writer = tracking if tracking is not None else tensorboard
         while run.global_step < config["num_steps"]:
             # Include iterator startup and epoch transitions in the training timing window.
             started = perf_counter()
@@ -153,8 +157,6 @@ def run_training(*, config, device):
                     writer.val.add_scalar("rollout/overall/success_rate", success_rate, step)
                     for task, metrics in summary["per_task"].items():
                         writer.val.add_scalar(f"rollout/{task}/success_rate", metrics["success_rate"], step)
-            if writer is not None and (report or success_rate is not None):
-                writer.flush()
 
             if checkpoint_enabled and success_rate is not None:
                 run.save_step(
@@ -163,6 +165,11 @@ def run_training(*, config, device):
                     val_loss=val_loss,
                     success_rate=success_rate,
                 )
+            # Publish the checkpoint before sending this step's complete metric row.
+            if tensorboard is not None and (report or success_rate is not None):
+                tensorboard.flush()
+            if tracking is not None:
+                tracking.commit()
             if report:
                 train_metric = EpochMSE(device)
 

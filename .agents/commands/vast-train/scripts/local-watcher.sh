@@ -55,6 +55,10 @@ BENCHMARK_MODE="${BENCHMARK_MODE:-training}"
 
 SSH_SESSION="${SSH_SESSION:-}"
 TB_SESSION="${TB_SESSION:-}"
+# A reserved port is not a dashboard when training has opted out.
+if [ "${TB_ENABLED:-}" = no ]; then
+  TB_URL=disabled
+fi
 case "$SSH_KNOWN_HOSTS" in
   "") KNOWN_HOSTS="$RUN_DIR/known_hosts" ;;
   /*) KNOWN_HOSTS="$SSH_KNOWN_HOSTS" ;;
@@ -191,7 +195,7 @@ verify_run() {
     S3_VERIFY='failed: final proof unavailable'
     return 1
   }
-  log "verifying S3 artifacts and TensorBoard scalars for $run via backup.py verify"
+  log "verifying required S3 artifacts for $run via backup.py verify"
   output=$(cd "$REPO" && S3_BUCKET="$S3_BUCKET" AWS_REGION="$AWS_REGION" \
     AWS_PROFILE="$AWS_PROFILE" "$UV" run --locked python \
     .agents/commands/vast-train/scripts/backup.py verify --run-name "$run" \

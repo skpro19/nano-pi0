@@ -1,5 +1,6 @@
 """Dependency-light checks for the Vast prompt and helper workflow."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,26 @@ class PlanCoreTest(unittest.TestCase):
             config.write_text(workflow.yaml.safe_dump(settings))
             with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
                 workflow.validate_training_config(config_path=config)
+
+    def test_incompatible_benchmark_pins_block_before_local_preflight(self):
+        for suite in ("evaluation", "followup"):
+            source = PROJECT / f"configs/benchmark-{suite}.yaml"
+            with (
+                self.subTest(suite=suite),
+                tempfile.TemporaryDirectory() as temp,
+                mock.patch.object(workflow, "ROOT", Path(temp) / "runs"),
+                mock.patch.object(workflow, "git_preflight", return_value="a" * 40),
+                mock.patch.object(workflow, "local_preflight") as preflight,
+                mock.patch.object(workflow, "provision") as provision_run,
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+            ):
+                self.assertEqual(workflow.main(argv=["--config", str(source)]), 1)
+                self.assertIn(f"format_version 8; expected {workflow.FORMAT_VERSION}", stderr.getvalue())
+                preflight.assert_not_called()
+                provision_run.assert_not_called()
+
+    def test_unknown_benchmark_pin_is_not_assumed_incompatible(self):
+        workflow.check_benchmark_pin("a" * 64)
 
     def test_plan_cli_snapshots_without_cloud_calls(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -512,7 +533,13 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
         self.assertIn("STATUS=destroyed_and_verified", output)
         self.assertIn("destroy-called", output)
 
-    def _run_start_services(self, *, curl_ok: bool, runner_exits: bool = False) -> tuple[int, Path]:
+    def _run_start_services(
+            self,
+            *,
+            curl_ok: bool,
+            runner_exits: bool = False,
+            tensorboard: bool = True) -> tuple[int, Path]:
+        """Run the remote launcher against stub sessions and a configurable dashboard."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -553,9 +580,18 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
                    PATH=f"{bin_dir}:{os.environ['PATH']}",
                    LOG_PATH="outputs/run's logs $(exit 1)",
                    RUNNER_EXITS="yes" if runner_exits else "no",
+                   TB_ENABLED="yes" if tensorboard else "no",
+                   WANDB_ENABLED="no" if tensorboard else "yes",
                    TMUX_STATE=str(tmux_state))
         result = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True)
         return result.returncode, project / ".vast-train/state/failed"
+
+    def test_start_services_skips_disabled_dashboard(self):
+        code, failed = self._run_start_services(curl_ok=False, tensorboard=False)
+        self.assertEqual(code, 0)
+        self.assertFalse(failed.exists())
+        sessions = failed.parents[3] / "tmux"
+        self.assertEqual({path.name for path in sessions.iterdir()}, {"train", "ckpt-bkp"})
 
     def test_start_services_failure_writes_failed_marker(self):
         code, failed = self._run_start_services(curl_ok=False)
@@ -579,6 +615,7 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
         with tempfile.TemporaryDirectory() as temp:
             state = {"run": {"host": "h", "port": 1, "known_hosts": "/tmp/known",
                              "run_dir": temp},
+                     "wandb_enabled": True, "tensorboard_enabled": False,
                      "status": "awaiting_handoff", "training_launch_requested": True}
             with mock.patch.object(setup_run, "ensure_forwarding"), \
                     mock.patch.object(setup_run, "ensure_watcher") as watcher:
@@ -586,6 +623,8 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
                 with self.assertRaises(workflow_common.Blocked):
                     setup_run.launch(journal=journal, state=state, save=mock.Mock())
         self.assertEqual(journal.run.call_count, 2)
+        launch_script = journal.run.call_args_list[0].kwargs["input_text"]
+        self.assertTrue(launch_script.startswith("WANDB_ENABLED=yes\nTB_ENABLED=no\n"))
         fallback = journal.run.call_args.kwargs["args"][-1]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

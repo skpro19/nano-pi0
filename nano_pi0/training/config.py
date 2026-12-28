@@ -24,7 +24,9 @@ TOP_LEVEL_KEYS = (
     "validation",
     "rollout",
     "checkpoint",
+    "log_every_n_steps",
     "tensorboard",
+    "wandb",
 )
 CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best")
 DATASET_KEYS = ("root", "tasks")
@@ -42,7 +44,8 @@ ROLLOUT_KEYS = (
     "seed",
 )
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
-TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
+TENSORBOARD_KEYS = ("enabled", "log_dir")
+WANDB_KEYS = ("enabled", "project")
 
 
 def _require_keys(*, mapping, keys, scope):
@@ -78,6 +81,7 @@ def load_config(*, path=CONFIG_PATH):
         ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
+        ("wandb", WANDB_KEYS),
     ):
         _require_exact_keys(mapping=config[section], keys=keys, scope=section)
     validate_config(config)
@@ -125,7 +129,7 @@ def validate_policy_config(config):
 
 def validate_config(config):
     """Check all configured values independently of enabled flags."""
-    for key in ("batch_size", "num_steps"):
+    for key in ("batch_size", "num_steps", "log_every_n_steps"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     if type(config["num_workers"]) is not int or config["num_workers"] < 0:
@@ -202,10 +206,11 @@ def validate_config(config):
     tensorboard = config["tensorboard"]
     if not isinstance(tensorboard["enabled"], bool):
         raise ValueError("tensorboard.enabled must be a boolean")
-    if not isinstance(tensorboard["log_dir"], str) or not tensorboard["log_dir"]:
+    if not isinstance(tensorboard["log_dir"], str) or not tensorboard["log_dir"].strip():
         raise ValueError("tensorboard.log_dir must be a non-empty string")
-    log_interval = tensorboard["log_every_n_steps"]
-    if type(log_interval) is not int or log_interval < 1:
-        raise ValueError(
-            "tensorboard.log_every_n_steps must be a positive integer"
-        )
+
+    wandb = config["wandb"]
+    if not isinstance(wandb["enabled"], bool):
+        raise ValueError("wandb.enabled must be a boolean")
+    if not isinstance(wandb["project"], str) or not wandb["project"].strip():
+        raise ValueError("wandb.project must be a non-empty string")

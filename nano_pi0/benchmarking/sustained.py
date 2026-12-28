@@ -146,7 +146,9 @@ def _arm(*, config, directory, mode, connection, record):
     config["validation"].update(enabled=True, every_n_steps=TRAIN_STEPS)
     config["checkpoint"].update(enabled=True, save_every_n_steps=TRAIN_STEPS,
                                 save_dir=str(root / "checkpoints"))
-    config["tensorboard"]["log_dir"] = str(root / "tensorboard")
+    # Use the same local logging backend for both arms, even for W&B checkpoints.
+    config["tensorboard"].update(enabled=True, log_dir=str(root / "tensorboard"))
+    config["wandb"]["enabled"] = False
     save = train.CheckpointRun.save_step
     submitted = {}
     rows = []

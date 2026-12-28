@@ -43,7 +43,7 @@ if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-dataloader.yaml; then
   dataloader_suite=yes
 fi
 if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
-  if [ "$evaluation_only" != yes ]; then
+  if [ "$evaluation_only" != yes ] && [ "$TB_ENABLED" = yes ]; then
     if [ "$dataloader_suite" = yes ]; then
       TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
         "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard_log_dir'])")
@@ -72,7 +72,8 @@ if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
     touch "$CONTROL/state/runner-requested"
     # Bind later stop requests to the original pane and its direct runner process.
     pane=$(tmux new-session -d -s train -P -F '#{session_name} #{session_id} #{pane_id} #{pane_pid}' \
-      -e TRAIN_CONFIG="$CONTROL/train-config.yaml" -e MUJOCO_GL=egl -- bash "$HELPERS/runner.sh")
+      -e TRAIN_CONFIG="$CONTROL/train-config.yaml" -e MUJOCO_GL=egl \
+      -e WANDB_ENABLED="$WANDB_ENABLED" -- bash "$HELPERS/runner.sh")
     write_marker "$CONTROL/state/train-pane" "$pane"
     # tmux can return success even if the runner exits before installing its traps.
     for _ in $(seq 1 5); do

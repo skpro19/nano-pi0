@@ -60,19 +60,26 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}m {seconds:02d}s"
 
 
+# Track credentials read from .env without exporting them to unrelated subprocesses.
+_wandb_secrets: set[str] = set()
+
+
 def redact(text: str) -> str:
     """Strip signed URLs, authorization headers and known credentials before display or logging."""
+    for secret in _wandb_secrets:
+        text = text.replace(secret, "[redacted]")
     text = re.sub(r"(?i)https?://[^\s\"'<>]*\?[^\s\"'<>]*", "[redacted URL]", text)
     text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)[^\r\n\"']+", r"\1[redacted]", text)
     text = re.sub(r"\bhf_[A-Za-z0-9_]{8,}\b", "[redacted]", text)
     text = re.sub(
-        r"(?i)((?:AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
+        r"(?i)((?:AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|WANDB_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
         r"HUGGING_FACE_HUB_TOKEN|jupyter_token)[\"']?\s*[=:]\s*[\"']?)[^\s,\"']+",
         r"\1[redacted]", text)
     for key, value in os.environ.items():
         if value and len(value) >= 8 and (
                 key.startswith("AWS_") and ("KEY" in key or "TOKEN" in key)
-                or key in {"VAST_API_KEY", "HF_TOKEN", "HF_TOKEN_TRANSFER", "HUGGING_FACE_HUB_TOKEN"}):
+                or key in {"VAST_API_KEY", "WANDB_API_KEY", "HF_TOKEN", "HF_TOKEN_TRANSFER",
+                           "HUGGING_FACE_HUB_TOKEN"}):
             text = text.replace(value, "[redacted]")
     return text
 
@@ -84,7 +91,7 @@ def safe_value(value: object) -> object:
         return [safe_value(item) for item in value]
     if isinstance(value, dict):
         return {key: "[redacted]" if re.fullmatch(
-            r"(?i)AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
+            r"(?i)AWS_[A-Z_]*(?:KEY|TOKEN)[A-Z_]*|VAST_API_KEY|WANDB_API_KEY|HF_TOKEN(?:_TRANSFER)?|"
             r"HUGGING_FACE_HUB_TOKEN|jupyter_token|authorization", key)
                 else safe_value(item) for key, item in value.items()}
     return value
@@ -353,6 +360,25 @@ def load_hf_token(journal: Journal) -> str:
     if not token or any(character.isspace() for character in token):
         raise Blocked("HF_TOKEN_TRANSFER is missing/invalid in environment or .env")
     return token
+
+
+def load_wandb_key() -> str:
+    """Read one literal key without executing .env or printing its contents."""
+    key = os.environ.get("WANDB_API_KEY", "").strip()
+    path = REPO / ".env"
+    if not key and path.is_file():
+        try:
+            for line in path.read_text().splitlines():
+                match = re.fullmatch(r"\s*(?:export\s+)?WANDB_API_KEY\s*=\s*(.*)", line)
+                if match:
+                    parts = shlex.split(match[1], comments=True)
+                    key = parts[0] if len(parts) == 1 else ""
+        except (OSError, ValueError):
+            raise Blocked("Cannot read WANDB_API_KEY from .env") from None
+    if not key or not key.isprintable() or any(char.isspace() for char in key):
+        raise Blocked("WANDB_API_KEY is missing/invalid in environment or .env for W&B-enabled training")
+    _wandb_secrets.add(key)
+    return key
 
 
 def instances(journal: Journal) -> list[dict]:

@@ -37,6 +37,12 @@ class DataloaderManifestTest(unittest.TestCase):
         self.assertEqual(len({case["id"] for case in cases}), len(cases))
         self.assertTrue(all(case["seed"] == 42 for case in cases))
 
+    def test_workload_uses_local_logging_only(self):
+        """Keep external tracking out of the timed cases."""
+        workload = dataloader.load_dataloader_config()["workload_config"]
+        self.assertTrue(workload["tensorboard"]["enabled"])
+        self.assertFalse(workload["wandb"]["enabled"])
+
     def test_schedule_order_is_deterministic_and_seeded(self):
         first = dataloader.load_dataloader_config()["cases"]
         second = dataloader.load_dataloader_config()["cases"]
@@ -69,12 +75,10 @@ class DataloaderManifestTest(unittest.TestCase):
 
     def test_manifest_rejects_workload_digest_drift(self):
         raw = dataloader.CONFIG_PATH.read_text()
+        digest = dataloader.load_dataloader_config()["workload_sha256"]
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "benchmark-dataloader.yaml"
-            path.write_text(raw.replace(
-                "729984d2594c1d19f440ad34d177c2b86830aedcab6862c216bdf7c69a0fc6f5",
-                "0" * 64,
-            ))
+            path.write_text(raw.replace(digest, "0" * 64))
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 dataloader.load_dataloader_config(path=path)
 

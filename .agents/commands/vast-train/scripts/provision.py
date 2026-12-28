@@ -24,7 +24,7 @@ from s3_presign import export_credentials, presign
 from ssh_endpoint import select_endpoint
 from workflow_common import (
     BUCKET, DATASET_PATH, Blocked, HELPERS, PROFILE, REGION, REPO, Journal,
-    git_preflight, instances, load_hf_token, lock, now, ssh_args, write_json,
+    git_preflight, instances, load_hf_token, load_wandb_key, lock, now, ssh_args, write_json,
 )
 
 OFFER_QUERY = (
@@ -61,6 +61,9 @@ def validate_local_dataset(config: dict) -> None:
 
 def local_preflight(journal: Journal, *, config: dict) -> None:
     """Verify local tools, Vast access, the S3 bucket, and the locked environment."""
+    # Reject missing credentials before any cloud operations or paid rental.
+    if config.get("wandb", {}).get("enabled"):
+        load_wandb_key()
     for command in ("vastai", "aws", "jq", "ssh", "ssh-keyscan", "scp", "git", "tmux",
                     "flock", "ss", "curl", "uv", "timeout"):
         if shutil.which(command) is None:

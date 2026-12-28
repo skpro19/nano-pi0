@@ -41,7 +41,9 @@ def train_interval(*, config, ready, start):
     config["validation"]["every_n_steps"] = TRAIN_STEPS
     config["checkpoint"]["enabled"] = True
     config["checkpoint"]["save_dir"] = f"{EXPERIMENT_ROOT}/checkpoints"
-    config["tensorboard"]["log_dir"] = f"{EXPERIMENT_ROOT}/tensorboard"
+    # Keep benchmark logging local regardless of the checkpoint's training backend.
+    config["tensorboard"].update(enabled=True, log_dir=f"{EXPERIMENT_ROOT}/tensorboard")
+    config["wandb"]["enabled"] = False
 
     metrics = _train_metrics()
     writer = train.tensorboard_writer

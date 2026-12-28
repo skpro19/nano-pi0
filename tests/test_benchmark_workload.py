@@ -30,11 +30,9 @@ def _config():
             "save_every_n_steps": 200,
             "save_best": True,
         },
-        "tensorboard": {
-            "enabled": True,
-            "log_dir": "outputs/tensorboard",
-            "log_every_n_steps": 1,
-        },
+        "log_every_n_steps": 10,
+        "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
+        "wandb": {"enabled": True, "project": "nano-pi0"},
     }
 
 
@@ -133,6 +131,9 @@ class WorkloadTests(unittest.TestCase):
             self.assertTrue(config["validation"]["enabled"])
             self.assertEqual(config["validation"]["every_n_steps"], 200)
             self.assertTrue(config["checkpoint"]["enabled"])
+            self.assertTrue(config["tensorboard"]["enabled"])
+            self.assertFalse(config["wandb"]["enabled"])
+            self.assertEqual(config["log_every_n_steps"], original["log_every_n_steps"])
             self.assertTrue(config["checkpoint"]["save_dir"].startswith("outputs/experiments/"))
             self.assertTrue(config["tensorboard"]["log_dir"].startswith("outputs/experiments/"))
             self.assertNotEqual(config["checkpoint"]["save_dir"], original["checkpoint"]["save_dir"])

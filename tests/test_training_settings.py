@@ -50,11 +50,9 @@ def make_settings(**overrides):
             "save_every_n_steps": 1,
             "save_best": True,
         },
-        "tensorboard": {
-            "enabled": True,
-            "log_dir": "outputs/tensorboard",
-            "log_every_n_steps": 1,
-        },
+        "log_every_n_steps": 1,
+        "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
+        "wandb": {"enabled": True, "project": "nano-pi0"},
     }
     settings.update(overrides)
     return settings
@@ -81,12 +79,31 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["model"], make_settings()["model"])
         self.assertTrue(config["validation"]["enabled"])
         self.assertNotIn("seed", config["validation"])
-        self.assertTrue(config["tensorboard"]["enabled"])
+        self.assertEqual(config["log_every_n_steps"], 1)
+        self.assertFalse(config["tensorboard"]["enabled"])
         self.assertEqual(config["tensorboard"]["log_dir"], "outputs/tensorboard")
+        self.assertEqual(config["wandb"], {"enabled": True, "project": "nano-pi0"})
+
+    def test_training_and_benchmark_logging_defaults(self):
+        """Keep benchmark logging local and preserve each workload's reporting interval."""
+        for filename, interval in (
+            ("train.yaml", 10),
+            ("vast-smoke.yaml", 1),
+            ("vast-train.yaml", 10),
+            ("vast-train-single-task.yaml", 1),
+            ("benchmark-followup.yaml", 1),
+            ("benchmark-rollouts.yaml", 10),
+        ):
+            with self.subTest(filename=filename):
+                config = load_config(path=PROJECT_ROOT / "configs" / filename)
+                benchmark = filename.startswith("benchmark-")
+                self.assertEqual(config["log_every_n_steps"], interval)
+                self.assertEqual(config["tensorboard"]["enabled"], benchmark)
+                self.assertEqual(config["wandb"], {"enabled": not benchmark, "project": "nano-pi0"})
 
     def test_missing_required_keys_fail(self):
         """Both top-level and nested required settings must be present."""
-        for key in ("batch_size", "dataset", "model"):
+        for key in ("batch_size", "dataset", "model", "log_every_n_steps", "tensorboard", "wandb"):
             settings = make_settings()
             del settings[key]
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
@@ -104,7 +121,10 @@ class ConfigTests(unittest.TestCase):
             ("rollout", "width"),
             ("rollout", "batch_size"),
             ("checkpoint", "save_dir"),
+            ("tensorboard", "enabled"),
             ("tensorboard", "log_dir"),
+            ("wandb", "enabled"),
+            ("wandb", "project"),
         ):
             settings = make_settings()
             del settings[section][key]
@@ -167,6 +187,12 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "num_episodes"):
             self.load_mapping(settings)
 
+        for section in ("tensorboard", "wandb"):
+            settings = make_settings()
+            settings[section]["log_every_n_steps"] = 1
+            with self.subTest(section=section), self.assertRaisesRegex(ValueError, "log_every_n_steps"):
+                self.load_mapping(settings)
+
         settings = make_settings()
         settings["dataset"]["extra"] = "value"
         with self.assertRaisesRegex(ValueError, "extra"):
@@ -203,6 +229,8 @@ class ConfigTests(unittest.TestCase):
         """Reject invalid numeric ranges, worker combinations and ambiguous flags."""
         for key, value in [
             ("batch_size", True), ("batch_size", 0), ("num_steps", -1),
+            ("log_every_n_steps", 0), ("log_every_n_steps", True), ("log_every_n_steps", 1.5),
+            ("wandb", None),
             ("learning_rate", 0), ("learning_rate", float("nan")),
             ("learning_rate", float("inf")), ("learning_rate", False),
             ("seed", True), ("seed", "42"),
@@ -239,13 +267,20 @@ class ConfigTests(unittest.TestCase):
                     self.load_settings(validation=validation)
 
         for key, value in [
-            ("enabled", 1), ("log_dir", None), ("log_dir", ""),
-            ("log_every_n_steps", 0), ("log_every_n_steps", True),
+            ("enabled", 1), ("log_dir", None), ("log_dir", ""), ("log_dir", "  "),
         ]:
             tensorboard = {**base_tensorboard, key: value}
             with self.subTest(section="tensorboard", key=key, value=value):
                 with self.assertRaisesRegex(ValueError, key):
                     self.load_settings(tensorboard=tensorboard)
+
+        for key, value in [
+            ("enabled", 1), ("enabled", "false"), ("project", None), ("project", ""), ("project", "  "),
+        ]:
+            wandb = {"enabled": False, "project": "nano-pi0", key: value}
+            with self.subTest(section="wandb", key=key, value=value):
+                with self.assertRaisesRegex(ValueError, f"wandb.{key}"):
+                    self.load_settings(wandb=wandb)
 
         base_rollout = make_settings()["rollout"]
         for key, value in [

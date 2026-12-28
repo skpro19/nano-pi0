@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from nano_pi0.benchmarking import dataloader, paired_analysis
 
 BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
 FOLLOWUP_CONFIG = REPO / "configs/benchmark-followup.yaml"
+TB_DISABLED = "not_applicable: TensorBoard disabled"
 
 
 def _evaluation_config(config_path: Path):
@@ -87,11 +89,13 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _config_roots(config_path: Path) -> tuple[Path, Path, Path]:
-    config = yaml.safe_load(config_path.read_text())
-    save_dir = Path(config["checkpoint"]["save_dir"])
-    log_dir = Path(config["tensorboard"]["log_dir"])
-    return REPO / save_dir, REPO / log_dir, config_path
+def _config_roots(config: dict) -> tuple[Path, Path | None]:
+    """Only explicit opt-out removes the training log directory requirement."""
+    checkpoint_dir = REPO / config["checkpoint"]["save_dir"]
+    tensorboard = config["tensorboard"]
+    if tensorboard.get("enabled") is False:
+        return checkpoint_dir, None
+    return checkpoint_dir, REPO / tensorboard["log_dir"]
 
 
 def _has_files(path: Path) -> bool:
@@ -124,19 +128,17 @@ def discover(*, config_path: Path) -> str:
         if not ready:
             raise RuntimeError("Evaluation run is not ready: waiting for protocol artifact")
         return ready[0]
-    checkpoint_dir, log_dir, _ = _config_roots(config_path)
-    names = set()
-    for root in (checkpoint_dir, log_dir):
-        if root.is_dir():
-            names.update(path.name for path in root.iterdir() if path.is_dir())
-    ready = sorted(name for name in names
-                   if (checkpoint_dir / name).is_dir()
-                   and any(path.is_file() for path in (checkpoint_dir / name).glob("*.pt"))
-                   and _has_files(log_dir / name))
+    checkpoint_dir, log_dir = _config_roots(yaml.safe_load(config_path.read_text()))
+    ready = sorted(
+        run.name for run in checkpoint_dir.iterdir()
+        if run.is_dir() and any(path.is_file() for path in run.glob("*.pt"))
+        and (log_dir is None or _has_files(log_dir / run.name))
+    ) if checkpoint_dir.is_dir() else []
     if len(ready) > 1:
         raise RuntimeError(f"Expected one ready run directory, found {len(ready)}")
     if not ready:
-        raise RuntimeError("Run is not ready: waiting for checkpoint and TensorBoard outputs")
+        required = "checkpoint" if log_dir is None else "checkpoint and TensorBoard outputs"
+        raise RuntimeError(f"Run is not ready: waiting for {required}")
     return ready[0]
 
 
@@ -264,6 +266,21 @@ def _sync_evaluation(*, config_path: Path, run_name: str,
         atomic_write(path=final_proof, text=json.dumps(proof) + "\n")
 
 
+def _wandb_transaction(run_name: str) -> Path:
+    """Select only the native transaction file, never SDK logs or latest-run links."""
+    pattern = re.compile(rf"(?:offline-)?run-[0-9]{{8}}_[0-9]{{6}}-{re.escape(run_name)}")
+    matches = []
+    for directory in (REPO / "outputs/wandb").glob("*"):
+        if directory.is_symlink() or not pattern.fullmatch(directory.name):
+            continue
+        transaction = directory / f"run-{run_name}.wandb"
+        if transaction.is_file() and not transaction.is_symlink():
+            matches.append(transaction)
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one W&B transaction file for {run_name}, found {len(matches)}")
+    return matches[0]
+
+
 def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -> None:
     """Publish a proof only after all completed-run uploads succeed."""
     if _dataloader_config(config_path) is not None:
@@ -274,13 +291,14 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
         _sync_evaluation(config_path=config_path, run_name=run_name,
                          final_proof=final_proof)
         return
-    checkpoint_dir, log_dir, _ = _config_roots(config_path)
+    config = yaml.safe_load(config_path.read_text())
+    checkpoint_dir, log_dir = _config_roots(config)
     bucket = _bucket()
     checkpoint_source = checkpoint_dir / run_name
-    tensorboard_source = log_dir / run_name
+    tensorboard_source = log_dir / run_name if log_dir is not None else None
     if not checkpoint_source.is_dir():
         raise RuntimeError(f"Missing checkpoint run directory: {checkpoint_source}")
-    if not tensorboard_source.is_dir():
+    if tensorboard_source is not None and not tensorboard_source.is_dir():
         raise RuntimeError(f"Missing TensorBoard run directory: {tensorboard_source}")
     destination = f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/"
     tensorboard_destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/tensorboard/"
@@ -290,8 +308,15 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
         latest = checkpoint_source / "latest.pt"
         proof = _final_proof(latest=latest, config_path=config_path, run_name=run_name)
         # Force final copies because sync can skip same-sized replacements.
-        for config, name in ((BENCHMARK_CONFIG, 'baseline'), (FOLLOWUP_CONFIG, 'followup')):
-            if proof['config_sha256'] == digest(config):
+        if config["wandb"]["enabled"]:
+            transaction = _wandb_transaction(run_name)
+            proof["wandb_sha256"] = digest(transaction)
+            _aws("s3", "cp", str(transaction),
+                 f"s3://{bucket}/{RUNS_BASE}/{run_name}/wandb/{transaction.name}", "--only-show-errors")
+        for benchmark, name in ((BENCHMARK_CONFIG, 'baseline'), (FOLLOWUP_CONFIG, 'followup')):
+            if proof['config_sha256'] == digest(benchmark):
+                if tensorboard_source is None:
+                    raise RuntimeError("Benchmark artifacts require TensorBoard output")
                 artifact = tensorboard_source / f'{name}.json'
                 proof[f'{name}_sha256'] = digest(artifact)
                 _aws('s3', 'cp', str(artifact), tensorboard_destination + artifact.name, '--only-show-errors')
@@ -299,8 +324,9 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
         _aws("s3", "cp", str(latest), destination + "latest.pt", "--only-show-errors")
         excludes.extend(["--exclude", "latest.pt"])
     _aws("s3", "sync", str(checkpoint_source), destination, *excludes, "--only-show-errors")
-    _aws("s3", "sync", str(tensorboard_source), tensorboard_destination,
-         *tensorboard_excludes, "--only-show-errors")
+    if tensorboard_source is not None:
+        _aws("s3", "sync", str(tensorboard_source), tensorboard_destination,
+             *tensorboard_excludes, "--only-show-errors")
     _aws("s3", "cp", str(config_path),
          f"s3://{bucket}/{RUNS_BASE}/{run_name}/train-config.yaml", "--only-show-errors")
     control_dir = config_path.parent
@@ -1046,18 +1072,26 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         return result
     objects = [(RUNS_BASE, "train-config.yaml", "config_sha256"),
                (CHECKPOINT_BASE, "latest.pt", "sha256")]
-    # The watcher exports its local config path from setup.env. Never let a
-    # substituted config or omitted baseline hash downgrade a benchmark run.
-    resolved_config = os.environ.get("RESOLVED_CONFIG")
+    # Bind the proof to the watcher's trusted snapshot before applying its log policy.
+    disabled = False
+    verify_wandb = "wandb_sha256" in proof
+    if resolved_config:
+        snapshot = Path(resolved_config).read_bytes()
+        if hashlib.sha256(snapshot).hexdigest() != proof.get("config_sha256"):
+            result["checkpoints"] = "failed: final proof does not match local config"
+            return result
+        config = yaml.safe_load(snapshot)
+        disabled = config["tensorboard"].get("enabled") is False
+        verify_wandb |= config["wandb"]["enabled"]
+    if verify_wandb:
+        objects.append((RUNS_BASE, f"wandb/run-{run_name}.wandb", "wandb_sha256"))
+    # Never let an omitted baseline or followup hash downgrade a benchmark run.
     verify_baseline = "baseline_sha256" in proof or os.environ.get("CONFIG_SLUG") == "000-benchmark-rollouts"
     if BENCHMARK_CONFIG.is_file():
         verify_baseline |= proof.get("config_sha256") == digest(BENCHMARK_CONFIG)
     verify_followup = 'followup_sha256' in proof or os.environ.get('CONFIG_SLUG') == '000-benchmark-followup'
     if FOLLOWUP_CONFIG.is_file():
         verify_followup |= proof.get('config_sha256') == digest(FOLLOWUP_CONFIG)
-    if (verify_baseline or verify_followup) and resolved_config and digest(Path(resolved_config)) != proof.get("config_sha256"):
-        result["checkpoints"] = "failed: final proof does not match local config"
-        return result
     if verify_baseline:
         objects.append((RUNS_BASE, "tensorboard/baseline.json", "baseline_sha256"))
     if verify_followup:
@@ -1076,6 +1110,11 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         result["checkpoints"] += " and baseline.json SHA-256"
     if verify_followup:
         result['checkpoints'] += ' and followup.json SHA-256'
+    if verify_wandb:
+        result["checkpoints"] += " and W&B transaction SHA-256"
+    if disabled and not (verify_baseline or verify_followup):
+        result["tensorboard"] = TB_DISABLED
+        return result
     with tempfile.TemporaryDirectory(prefix="nano-pi0-verify-") as directory:
         copied = _aws("s3", "cp", "--recursive", "--only-show-errors",
                       "--exclude", "*", "--include", "*tfevents*",
@@ -1117,6 +1156,7 @@ def main(*, argv: list[str] | None = None) -> int:
             print(json.dumps(result))
             artifacts_verified = (
                 result["tensorboard"].startswith("verified")
+                or result["tensorboard"] == TB_DISABLED
                 or result.get("evaluation", "").startswith("verified")
                 or result.get("dataloader", "").startswith("verified")
             )

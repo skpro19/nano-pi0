@@ -11,9 +11,11 @@ from scripts.benchmark_rollouts import CONFIG, train
 
 class BenchmarkTest(unittest.TestCase):
     def test_schedule(self):
-        """Keep workload changes limited to the length of the run."""
+        """Only shorten the production run and switch to local benchmark logging."""
         expected = train.load_config(path=CONFIG.with_name("vast-train.yaml"))
         expected["num_steps"] = 800
+        expected["tensorboard"]["enabled"] = True
+        expected["wandb"]["enabled"] = False
         self.assertEqual(train.load_config(path=CONFIG), expected)
         for key in ("validation", "rollout"):
             self.assertEqual(expected[key]["every_n_steps"], 200)

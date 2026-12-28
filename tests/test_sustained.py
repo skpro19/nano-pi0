@@ -41,7 +41,9 @@ class SustainedTest(unittest.TestCase):
     def run_fake(self, connection, *, steps=range(200, 1201, 200)):
         """Exercise the real save wrapper against atomic replacement of a tiny file."""
         config = {"num_steps": 800, "rollout": {"enabled": True}, "checkpoint": {"save_dir": "baseline"},
-                  "validation": {}, "tensorboard": {"log_dir": "baseline"}}
+                  "validation": {}, "log_every_n_steps": 10,
+                  "tensorboard": {"enabled": False, "log_dir": "baseline"},
+                  "wandb": {"enabled": True, "project": "nano-pi0"}}
         original = copy.deepcopy(config)
         calls = []
         events = []
@@ -57,6 +59,9 @@ class SustainedTest(unittest.TestCase):
             calls.append(config)
             self.assertEqual(config["num_steps"], 1200)
             self.assertFalse(config["rollout"]["enabled"])
+            self.assertTrue(config["tensorboard"]["enabled"])
+            self.assertFalse(config["wandb"]["enabled"])
+            self.assertEqual(config["log_every_n_steps"], original["log_every_n_steps"])
             self.assertEqual(config["validation"], {"enabled": True, "every_n_steps": 200})
             self.assertEqual(config["checkpoint"]["save_every_n_steps"], 200)
             for path in (config["checkpoint"]["save_dir"], config["tensorboard"]["log_dir"]):

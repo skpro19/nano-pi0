@@ -116,9 +116,32 @@ done
 
 setsid bash -c '
   set -o pipefail
-  /root/.local/bin/uv run --locked python "$2" \
-    --config "$TRAIN_CONFIG" 2>&1 | tee -a "$1"
-' bash "$LOG_FILE" "$entrypoint" &
+  # Consume the private file once, only in the training process group.
+  set +x
+  unset WANDB_API_KEY
+  if [ "${WANDB_ENABLED:-no}" = yes ]; then
+    if ! IFS= read -r WANDB_API_KEY < "$3/wandb.key" || [ -z "$WANDB_API_KEY" ]; then
+      echo "ERROR: missing WANDB_API_KEY for W&B-enabled training" >&2
+      exit 1
+    fi
+    rm -f "$3/wandb.key" || exit 1
+  fi
+  train() {
+    if [ -n "$WANDB_API_KEY" ]; then
+      # Never send a transferred key to an endpoint inherited from the rental.
+      export WANDB_API_KEY WANDB_MODE=online WANDB_BASE_URL=https://api.wandb.ai
+    fi
+    exec /root/.local/bin/uv run --locked python "$1" --config "$TRAIN_CONFIG"
+  }
+  # Filter accidental key echoes before they reach tmux or training.log.
+  if [ -n "$WANDB_API_KEY" ]; then
+    train "$2" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
+      printf "%s\n" "${line//"$WANDB_API_KEY"/[redacted]}"
+    done | tee -a "$1"
+  else
+    train "$2" 2>&1 | tee -a "$1"
+  fi
+' bash "$LOG_FILE" "$entrypoint" "$CONTROL_DIR" &
 runner_pid=$!
 write_marker "${CONTROL_DIR}/state/runner-pid" "$runner_pid"
 

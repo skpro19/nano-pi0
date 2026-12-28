@@ -32,7 +32,8 @@ class BackupTest(unittest.TestCase):
         (self.control / 's3-env.env').touch()
         self.config = self.control / 'train-config.yaml'
         self.config.write_text(f'num_steps: 42\ncheckpoint:\n  save_dir: {self.root}/checkpoints\n'
-                               f'tensorboard:\n  log_dir: {self.root}/runs\n')
+                               f'tensorboard:\n  enabled: true\n  log_dir: {self.root}/runs\n'
+                               'wandb:\n  enabled: false\n')
         self.benchmark = self.root / 'configs/benchmark-rollouts.yaml'
         self.benchmark.parent.mkdir()
         self.benchmark.write_bytes(b'# benchmark\n' + self.config.read_bytes())
@@ -54,6 +55,7 @@ class BackupTest(unittest.TestCase):
 case "$3" in
   */latest.pt) cat "$ROOT/checkpoints/run/latest.pt"; exit "${DOWNLOAD_RC:-0}" ;;
   */train-config.yaml) cat "$ROOT/.vast-train/train-config.yaml" ;;
+  s3://*/runs/run/wandb/run-run.wandb) cat "$ROOT/uploaded.wandb" ;;
   s3://*/runs/run/tensorboard/baseline.json) cat "$ROOT/runs/run/baseline.json" ;;
   *) echo upload >> "$ROOT/history"; exit 7 ;;
 esac
@@ -125,6 +127,58 @@ printf '%s\\n' "$@" > "$ROOT/args"
                                 '--only-show-errors')
         self.assertEqual(json.loads(self.proof.read_text()),
                          dict(self._proof(), baseline_sha256=hashlib.sha256(baseline.read_bytes()).hexdigest()))
+
+    def test_final_wandb_transaction_only(self):
+        """Periodic backups skip W&B; final backups require one exact SDK file."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self.config.write_text(self.config.read_text().replace('enabled: false', 'enabled: true'))
+        self.latest.write_bytes(b'checkpoint')
+        root = self.root / 'outputs/wandb'
+        online = root / 'run-20260101_123456-run'
+        online.mkdir(parents=True)
+        (online / 'debug.log').touch()
+        (online / 'run-other.wandb').touch()
+        other = root / 'run-20260101_123456-other-run'
+        other.mkdir()
+        (other / 'run-run.wandb').touch()
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 42}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=self.config, run_name='run')
+            self.assertNotIn('wandb', str(aws.call_args_list))
+            with self.assertRaisesRegex(RuntimeError, 'found 0'):
+                backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+            self.assertFalse(self.proof.exists())
+            for directory in (online, root / f'offline-{online.name}'):
+                directory.mkdir(exist_ok=True)
+                transaction = directory / 'run-run.wandb'
+                transaction.write_bytes(b'transactions')
+                aws.reset_mock()
+                backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+                uploads = [call for call in aws.call_args_list if 'wandb' in str(call)]
+                self.assertEqual(uploads, [mock.call(
+                    's3', 'cp', str(transaction), f's3://{backup._bucket()}/runs/run/wandb/run-run.wandb',
+                    '--only-show-errors')])
+                self.assertEqual(json.loads(self.proof.read_text()),
+                                 dict(self._proof(), wandb_sha256=backup.digest(transaction)))
+                transaction.unlink()
+
+    def test_watcher_requires_wandb_hash_and_s3_bytes(self):
+        """The trusted snapshot requires W&B verification even without TensorBoard."""
+        self.config.write_text(self.config.read_text().replace('enabled: true', 'enabled: false')
+                               .replace('wandb:\n  enabled: false', 'wandb:\n  enabled: true'))
+        self.latest.write_bytes(b'checkpoint')
+        uploaded = self.root / 'uploaded.wandb'
+        uploaded.write_bytes(b'transactions')
+        proof = dict(self._proof(), wandb_sha256=backup.digest(uploaded))
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)):
+            result = backup.verify(run_name='run', expected_step=42, proof=proof)
+            self.assertTrue(result['checkpoints'].startswith('verified'), result)
+            result = backup.verify(run_name='run', expected_step=42, proof=self._proof())
+            self.assertIn('mismatch for wandb/run-run.wandb', result['checkpoints'])
+            uploaded.write_bytes(b'corrupt')
+            result = backup.verify(run_name='run', expected_step=42, proof=proof)
+            self.assertIn('mismatch for wandb/run-run.wandb', result['checkpoints'])
 
     def test_watcher_requires_benchmark_proof_and_s3_bytes(self):
         """A missing hash, substituted config or corrupt object must stop verification."""
@@ -310,6 +364,43 @@ fi
         return {'run_name': 'run', 'global_step': 42,
                 'sha256': hashlib.sha256(self.latest.read_bytes()).hexdigest(),
                 'config_sha256': hashlib.sha256(self.config.read_bytes()).hexdigest()}
+
+    def test_disabled_tensorboard_training(self):
+        """Require a unique checkpoint run, final proof and both hashes, but no logs."""
+        self.config.write_text(self.config.read_text().replace('enabled: true', 'enabled: false'))
+        self.events.unlink()
+        self.events.parent.rmdir()
+        with self.assertRaisesRegex(RuntimeError, 'not ready'):
+            backup.discover(config_path=self.config)
+        self.latest.write_bytes(b'checkpoint')
+        self.assertEqual(backup.discover(config_path=self.config), 'run')
+        other = self.latest.parent.parent / 'other'
+        other.mkdir()
+        (other / 'latest.pt').touch()
+        with self.assertRaisesRegex(RuntimeError, 'found 2'):
+            backup.discover(config_path=self.config)
+
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 42}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=self.config, run_name='run')
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+            self.assertNotIn('tensorboard/', str(aws.call_args_list))
+            self.assertEqual([call.args[2] for call in aws.call_args_list], [
+                str(self.latest.parent), str(self.config), str(self.latest),
+                str(self.latest.parent), str(self.config)])
+        proof = json.loads(self.proof.read_text())
+        self.assertEqual(proof, self._proof())
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)), \
+                mock.patch.object(backup, '_aws') as events:
+            result = backup.verify(run_name='run', expected_step=42, proof=proof)
+            self.assertEqual(result['tensorboard'], backup.TB_DISABLED)
+            self.assertEqual(backup.main(argv=['verify', '--run-name', 'run', '--proof',
+                                                json.dumps(proof), '--expected-step', '42']), 0)
+            for key in ('sha256', 'config_sha256'):
+                result = backup.verify(run_name='run', expected_step=42, proof={**proof, key: 'bad'})
+                self.assertTrue(result['checkpoints'].startswith('failed'), result)
+            events.assert_not_called()
 
     def test_local_verification(self):
         """Reject a stale proof, corrupted stream or nonzero AWS exit after EOF."""

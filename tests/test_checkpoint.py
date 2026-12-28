@@ -80,11 +80,9 @@ class CheckpointTests(unittest.TestCase):
             "persistent_workers": False,
             "pin_memory": False,
             "validation": {"enabled": True, "fraction": 0.33, "every_n_steps": 1},
-            "tensorboard": {
-                "enabled": True,
-                "log_dir": str(self.root / "logs"),
-                "log_every_n_steps": 1,
-            },
+            "log_every_n_steps": 1,
+            "tensorboard": {"enabled": True, "log_dir": str(self.root / "logs")},
+            "wandb": {"enabled": False, "project": "nano-pi0"},
             "checkpoint": {
                 "enabled": True,
                 "save_dir": str(self.root / "checkpoints"),
@@ -101,6 +99,57 @@ class CheckpointTests(unittest.TestCase):
     def latest(self):
         """Find the newest independent run in this test's temporary directory."""
         return max((self.root / "checkpoints").glob("*/latest.pt"))
+
+    def test_native_tracking_cadence(self):
+        """Batch coincident updates, preserving distinct training and validation losses."""
+        self.config["wandb"]["enabled"] = True
+        self.config["tensorboard"]["enabled"] = False
+        self.config["log_every_n_steps"] = 3
+        self.config["validation"]["every_n_steps"] = 6
+        self.config["rollout"] = {"enabled": True, "every_n_steps": 2}
+        trials = [{"task": "pick", "success": True}]
+        with (
+            patch("wandb.init") as init,
+            patch("scripts.train.evaluate_rollouts", return_value=trials),
+            patch("scripts.train.validate", return_value=0.25),
+        ):
+            self.train(num_steps=7)
+        self.assertFalse((self.root / "logs").exists())
+        self.assertEqual(init.call_args.kwargs["id"], self.latest().parent.name)
+        self.assertEqual(init.call_args.kwargs["config"], self.config)
+        self.assertEqual(init.call_args.kwargs["project"], "nano-pi0")
+        run = init.return_value.__enter__.return_value
+        rows = [call.args[0] for call in run.log.call_args_list]
+        self.assertEqual([row["global_step"] for row in rows], [2, 3, 4, 6, 7])
+        self.assertNotIn("train/loss", rows[0])
+        self.assertIn("train/grad_norm", rows[1])
+        self.assertIn("perf/train_steps_per_sec", rows[1])
+        self.assertIn("train/loss", rows[3])
+        self.assertIn("train/interval_loss", rows[3])
+        self.assertEqual(rows[3]["val/interval_loss"], 0.25)
+        self.assertEqual(rows[3]["rollout/pick/success_rate"], 1.0)
+        self.assertNotIn("val/interval_loss", rows[4])
+        run.summary.__setitem__.assert_called_once_with("best_success_step", 2)
+        init.return_value.__exit__.assert_called_once_with(None, None, None)
+
+    def test_dual_tracking_and_failure(self):
+        """Both sinks see the same values, and SDK errors cannot discard a best checkpoint."""
+        self.config["wandb"]["enabled"] = True
+        self.config["rollout"] = {"enabled": True, "every_n_steps": 1}
+        with (
+            patch("wandb.init") as init,
+            patch("scripts.train.evaluate_rollouts", return_value=[{"task": "pick", "success": True}]),
+        ):
+            run = init.return_value.__enter__.return_value
+            run.log.side_effect = RuntimeError("upload failed")
+            with self.assertRaisesRegex(RuntimeError, "upload failed"):
+                self.train(num_steps=1)
+        path = self.latest()
+        self.assertTrue(path.with_name("best.pt").is_file())
+        events = EventAccumulator(str(self.root / "logs" / path.parent.name / "train")).Reload()
+        loss = events.Scalars("train/loss")[0].value
+        self.assertAlmostEqual(loss, run.log.call_args.args[0]["train/loss"])
+        self.assertIs(init.return_value.__exit__.call_args.args[0], RuntimeError)
 
     def test_validation_and_save_cadences_are_independent(self):
         """Save periodic files separately from the best validation score."""
@@ -142,7 +191,7 @@ class CheckpointTests(unittest.TestCase):
 
     def test_performance_windows_exclude_evaluation_and_checkpointing(self):
         """Measure two independent training windows and whole multi-trial evaluations."""
-        self.config["tensorboard"]["log_every_n_steps"] = 2
+        self.config["log_every_n_steps"] = 2
         self.config["rollout"] = {"enabled": True, "every_n_steps": 2}
         trials = [{"task": "pick", "success": True}] * 4
         # Each row contains batch start, update done, then optional rollout bounds.
@@ -183,18 +232,19 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 5)
 
     def test_reject_old_checkpoint(self):
-        """Reject even a fully populated v7 checkpoint before constructing the policy."""
+        """Reject even a fully populated v8 checkpoint before constructing the policy."""
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 8)
+        self.assertEqual(state["format_version"], 9)
+        self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "batches_in_epoch", "epoch_start_generators",
             "optimizer", "optimizer_type",
         ):
             self.assertNotIn(key, state)
         self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
-        state["format_version"] = 7
+        state["format_version"] = 8
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
@@ -202,12 +252,12 @@ class CheckpointTests(unittest.TestCase):
             policy.assert_not_called()
 
     def test_missing_policy_settings(self):
-        """Never substitute defaults for missing v8 model or dataset settings."""
+        """Never substitute defaults for missing v9 model or dataset settings."""
         path = self.root / "incomplete.pt"
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 8, "config": config}, path)
+            torch.save({"format_version": 9, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 

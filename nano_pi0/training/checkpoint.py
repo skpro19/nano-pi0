@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 8 stores fresh-run checkpoints with task-qualified splits and rollout scores.
-FORMAT_VERSION = 8
+# Version 9 stores a shared logging cadence and explicit TensorBoard and W&B settings.
+FORMAT_VERSION = 9
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",

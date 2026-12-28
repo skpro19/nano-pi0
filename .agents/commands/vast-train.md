@@ -37,6 +37,13 @@ on a slow one.
   Preserve all CPU/RAM, workspace, power, thermal, PCIe Gen4 x16, measured H2D,
   connectivity, reliability, verification, display and S3 gates. The policy and
   probe scripts enforce thresholds; machine history never substitutes for tests.
+- After hardware checks and before S3, require the remote 8192×8192 BF16 compute
+  probe on every candidate: 5s warm-up, 20s sustained load, telemetry every 500ms
+  (at least 35 samples). Require median ≥120 BF16 TFLOPS, ≥2,200 MHz SM clock,
+  ≥95% utilization, peak ≤85°C, and no thermal slowdown or hardware power brake.
+  Save `compute-<instance>.json` and `.log` alongside the hardware report. A measured
+  failure uses hardware cooldown and verified removal before replacement; missing
+  or malformed evidence blocks provisioning.
 - At most three machines. `scripts/policy.py` under this command defines deadlines
   and cooldowns, including 24h GPU-start quarantine. Unknown states fail closed.
   Require the detached local supervisor before renting, an exact creation receipt,

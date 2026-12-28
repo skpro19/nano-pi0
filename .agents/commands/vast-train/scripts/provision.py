@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 
 from create_request import DISK_GB
-from hardware_gate import cpu_rank, evaluate
+from hardware_gate import cpu_rank, evaluate, evaluate_compute
 from machine_history import recent_results, record_result
 import policy
 from policy import MAX_PRICE
@@ -293,6 +293,31 @@ def cleanup_unlaunched(
     return "removed_and_verified"
 
 
+def compute_gate(*, journal: Journal, run: dict, directory: Path) -> dict:
+    """Benchmark every candidate before S3, separating bad evidence from a measured rejection."""
+    identity = run['instance_id']
+    command = (f'/opt/conda/bin/python - --warmup {policy.COMPUTE_WARMUP_SECONDS} '
+               f'--duration {policy.COMPUTE_DURATION_SECONDS} --interval-ms {policy.COMPUTE_SAMPLE_INTERVAL_MS}')
+    log = directory / f'compute-{identity}.log'
+    result = journal.run(args=ssh_args(run=run, command=command),
+                         input_text=(HELPERS / 'compute_probe.py').read_text(),
+                         timeout=90, check=False, log_path=log,
+                         description=f'Measure sustained BF16 throughput on instance {identity}')
+    try:
+        probe = json.loads(result.stdout) if not result.returncode else {}
+    except ValueError:
+        probe = {}
+    report = evaluate_compute(probe=probe)
+    write_json(path=directory / f'compute-{identity}.json', value=report)
+    if any(reason.startswith('Incomplete or malformed') for reason in report['failures']):
+        raise Blocked(f'Incomplete compute probe; inspect {log}')
+    journal.progress(text=f"GPU compute: {probe['bf16_tflops']['median']:.1f} BF16 TFLOPS, "
+                          f"{probe['clock_mhz']['median']:.0f} MHz, "
+                          f"{probe['utilization_pct']['median']:.1f}% utilization, "
+                          f"peak {probe['temperature_c']['max']:.1f} C")
+    return report
+
+
 def network_gate(*, journal: Journal, run: dict, directory: Path) -> dict:
     """Measure S3 PUT latency and upload speed on the instance before setup."""
     key = f"runs/.netgate/{uuid.uuid4().hex}"
@@ -546,6 +571,11 @@ def provision(
         pcie = probe["gpus"][0]["pcie_h2d_gbps"]
         journal.progress(text=f"Hardware passed: {probe['physical_cores']} physical cores, "
                               f"{probe['memory_bytes'] / 1e9:.1f} GB RAM, {pcie:.1f} GB/s PCIe H2D")
+        compute = compute_gate(journal=journal, run=run, directory=directory)
+        if not compute['passed']:
+            reject(journal=cleanup_journal, attempt=attempt, save=save,
+                   reason='GPU compute: ' + '; '.join(compute['failures']), cooldown='hardware')
+            continue
         network = network_gate(journal=journal, run=run, directory=directory)
         write_json(path=directory / "network.json", value=network)
         if not network["passed"]:

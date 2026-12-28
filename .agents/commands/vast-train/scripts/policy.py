@@ -13,6 +13,15 @@ GPU_QUARANTINE_SECONDS = 24 * 3600
 COOLDOWN_SECONDS = {"startup": 3600, "hardware": 6 * 3600, "network": 3600}
 SUCCESS_SECONDS = 7 * 24 * 3600
 
+COMPUTE_WARMUP_SECONDS = 5
+COMPUTE_DURATION_SECONDS = 20
+COMPUTE_SAMPLE_INTERVAL_MS = 500
+COMPUTE_MIN_SAMPLES = 35
+COMPUTE_MIN_CLOCK_MHZ = 2200
+COMPUTE_MIN_UTILIZATION_PCT = 95
+COMPUTE_MIN_BF16_TFLOPS = 120
+COMPUTE_MAX_TEMPERATURE_C = 85
+
 
 def poll_seconds(*, status: str, elapsed: float) -> int:
     """Check new and nearly ready instances quickly; back off long image pulls."""

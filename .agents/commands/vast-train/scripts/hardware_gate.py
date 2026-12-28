@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 import re
 
+import policy
+
 
 def cpu_rank(model: object) -> int | None:
     # Missing or malformed offer data fails closed: an unrankable CPU is skipped.
@@ -68,6 +70,58 @@ def evaluate(*, probe: dict, offer: dict) -> dict:
                 failures.append(f"GPU {key} active or unknown")
     except (KeyError, TypeError, ValueError) as error:
         failures.append(f"Incomplete or malformed hardware probe: {error}")
+    return {"passed": not failures, "failures": failures, "probe": probe}
+
+
+def _compute_summary(*, probe: dict, key: str) -> dict:
+    """Validate every statistic, including those not used for acceptance."""
+    summary = probe[key]
+    if not isinstance(summary, dict):
+        raise ValueError(f"invalid {key} summary")
+    low, median, high, mean = (
+        number(values=summary, key=stat) for stat in ("min", "median", "max", "mean")
+    )
+    if not (low <= median <= high and low <= mean <= high):
+        raise ValueError(f"inconsistent {key} summary")
+    if low < 0 or (key == "utilization_pct" and high > 100):
+        raise ValueError(f"out-of-range {key} summary")
+    return summary
+
+
+def evaluate_compute(probe: dict) -> dict:
+    """Require a complete sustained-load run before assessing GPU performance."""
+    failures = []
+    try:
+        if not isinstance(probe, dict):
+            raise ValueError("expected a compute probe object")
+        if number(values=probe, key="warmup_seconds") < policy.COMPUTE_WARMUP_SECONDS:
+            raise ValueError("warmup_seconds below required warmup")
+        if number(values=probe, key="duration_seconds") < policy.COMPUTE_DURATION_SECONDS:
+            raise ValueError("duration_seconds below required measurement period")
+        for key, minimum in (("samples", policy.COMPUTE_MIN_SAMPLES), ("batches", 1)):
+            if type(probe[key]) is not int or probe[key] < minimum:
+                raise ValueError(f"{key} must be an integer of at least {minimum}")
+        summaries = {
+            key: _compute_summary(probe=probe, key=key)
+            for key in ("clock_mhz", "utilization_pct", "power_watts", "temperature_c", "bf16_tflops")
+        }
+        slowdowns = ("thermal_slowdown", "power_brake_slowdown")
+        for key in slowdowns:
+            if not isinstance(probe[key], bool):
+                raise ValueError(f"{key} must be boolean")
+
+        for key, minimum in (("clock_mhz", policy.COMPUTE_MIN_CLOCK_MHZ),
+                             ("utilization_pct", policy.COMPUTE_MIN_UTILIZATION_PCT),
+                             ("bf16_tflops", policy.COMPUTE_MIN_BF16_TFLOPS)):
+            if summaries[key]["median"] < minimum:
+                failures.append(f"median {key} below {minimum}")
+        if summaries["temperature_c"]["max"] > policy.COMPUTE_MAX_TEMPERATURE_C:
+            failures.append(f"peak temperature above {policy.COMPUTE_MAX_TEMPERATURE_C} C")
+        for key in slowdowns:
+            if probe[key]:
+                failures.append(f"GPU {key} active")
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        failures.append(f"Incomplete or malformed compute probe: {error}")
     return {"passed": not failures, "failures": failures, "probe": probe}
 
 

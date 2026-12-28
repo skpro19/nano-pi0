@@ -1,0 +1,10 @@
+kind: dataloader
+workload: configs/benchmark-rollouts.yaml
+workload_sha256: 729984d2594c1d19f440ad34d177c2b86830aedcab6862c216bdf7c69a0fc6f5
+schedule_seed: 2026
+steps_per_case: 800
+worker_counts: [0, 2, 4, 8]
+pin_memory_options: [false, true]
+persistent_worker_options: [false, true]
+output_dir: outputs/dataloader
+tensorboard_log_dir: outputs/tensorboard

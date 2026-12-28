@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import random
 import sys
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -58,19 +59,25 @@ def run_training(*, config, device):
     report_interval = validation["every_n_steps"]
     train_metric = EpochMSE(device)
     iterator = None
+    training_seconds = 0.0
+    data_wait_seconds = 0.0
+    log_interval = logging["log_every_n_steps"]
     with tensorboard_writer(
         settings=logging,
         has_validation=val_loader is not None,
         run_id=run.run_id,
     ) as writer:
         while run.global_step < config["num_steps"]:
+            # Include iterator startup and epoch transitions in exposed batch wait.
+            started = perf_counter()
             if iterator is None:
                 iterator = iter(train_loader)
             try:
                 batch = next(iterator)
             except StopIteration:
-                iterator = None
-                continue
+                iterator = iter(train_loader)
+                batch = next(iterator)
+            data_wait_seconds += perf_counter() - started
 
             loss, elements, run.global_step = train_step(
                 model=model,
@@ -80,12 +87,27 @@ def run_training(*, config, device):
                 device=device,
                 global_step=run.global_step,
                 writer=writer,
-                log_interval=logging["log_every_n_steps"],
+                log_interval=log_interval,
             )
             train_metric.update(loss=loss, elements=elements)
 
             step = run.global_step
             report = step % report_interval == 0 or step == config["num_steps"]
+            rollout_due = rollout["enabled"] and step % rollout["every_n_steps"] == 0
+            checkpoint_enabled = config["checkpoint"]["enabled"]
+            save_due = checkpoint_enabled and (report or step % config["checkpoint"]["save_every_n_steps"] == 0)
+            if writer is not None:
+                log_due = step % log_interval == 0
+                # Finish queued work only at timing boundaries, not on every step.
+                if device.type == "cuda" and (log_due or report or save_due or rollout_due):
+                    torch.cuda.synchronize(device)
+                training_seconds += perf_counter() - started
+                if log_due:
+                    writer.train.add_scalar("perf/train_steps_per_sec", log_interval / training_seconds, step)
+                    writer.train.add_scalar("perf/data_wait_fraction", data_wait_seconds / training_seconds, step)
+                    training_seconds = 0.0
+                    data_wait_seconds = 0.0
+
             train_loss = None
             val_loss = None
             if report:
@@ -106,10 +128,7 @@ def run_training(*, config, device):
                     val_loss=val_loss,
                 )
 
-            save_cadence = step % config["checkpoint"]["save_every_n_steps"] == 0
-            save_final = step == config["num_steps"]
-            checkpoint_enabled = config["checkpoint"]["enabled"]
-            if checkpoint_enabled and (report or save_cadence or save_final):
+            if save_due:
                 # Publish a checkpoint before expensive rollout evaluation so backup discovery can start.
                 run.save_step(
                     step=step,
@@ -120,7 +139,8 @@ def run_training(*, config, device):
 
             # Rollout selection is independent of validation loss and periodic saves.
             success_rate = None
-            if rollout["enabled"] and step % rollout["every_n_steps"] == 0:
+            if rollout_due:
+                rollout_started = perf_counter()
                 trials = evaluate_rollouts(
                     model=model,
                     normalizer=normalizer,
@@ -128,10 +148,12 @@ def run_training(*, config, device):
                     subset=val_loader.dataset,
                     settings=rollout,
                 )
+                rollout_seconds = perf_counter() - rollout_started
                 summary = summarize_rollouts(trials=trials)
                 success_rate = summary["overall"]["success_rate"]
                 print(f"Step {step}: rollout success {success_rate:.1%}")
                 if writer is not None:
+                    writer.val.add_scalar("perf/rollout_duration_sec", rollout_seconds, step)
                     writer.val.add_scalar("rollout/overall/success_rate", success_rate, step)
                     for task, metrics in summary["per_task"].items():
                         writer.val.add_scalar(f"rollout/{task}/success_rate", metrics["success_rate"], step)

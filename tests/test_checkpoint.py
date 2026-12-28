@@ -140,6 +140,35 @@ class CheckpointTests(unittest.TestCase):
         per_task = events.Scalars("rollout/pick/success_rate")
         self.assertEqual([e.value for e in per_task], [0.0, 0.75, 0.75, 0.5])
 
+    def test_performance_windows_exclude_evaluation_and_checkpointing(self):
+        """Measure two independent training windows and whole multi-trial evaluations."""
+        self.config["tensorboard"]["log_every_n_steps"] = 2
+        self.config["rollout"] = {"enabled": True, "every_n_steps": 2}
+        trials = [{"task": "pick", "success": True}] * 4
+        # Each row contains batch start, batch ready, update done, then optional rollout bounds.
+        timestamps = [
+            0, 1, 4,
+            100, 102, 104, 110, 130,
+            200, 201, 202,
+            300, 301, 302, 310, 342,
+        ]
+        with (
+            patch("scripts.train.perf_counter", side_effect=timestamps),
+            patch("scripts.train.evaluate_rollouts", return_value=trials),
+        ):
+            self.train(num_steps=4)
+        logs = self.root / "logs" / self.latest().parent.name
+        train = EventAccumulator(str(logs / "train")).Reload()
+        val = EventAccumulator(str(logs / "val")).Reload()
+        for stream, tag, expected in (
+            (train, "perf/train_steps_per_sec", [0.25, 0.5]),
+            (train, "perf/data_wait_fraction", [0.375, 0.5]),
+            (val, "perf/rollout_duration_sec", [20, 32]),
+        ):
+            events = stream.Scalars(tag)
+            self.assertEqual([event.step for event in events], [2, 4])
+            self.assertEqual([event.value for event in events], expected)
+
     def test_disabled_and_unshuffled(self):
         """No saving means no files; validation and shuffle are independently optional."""
         self.config["tensorboard"]["enabled"] = False

@@ -27,6 +27,7 @@ from setup_run import handoff, launch, setup
 from supervisor import check_previous, start_supervisor
 
 sys.path.insert(0, str(REPO))
+from nano_pi0.benchmarking import evaluation
 from nano_pi0.training.config import load_config
 
 ROOT = REPO / ".vast-train-local/runs"
@@ -61,6 +62,21 @@ def new_directory(*, source: Path, root: Path | None = None) -> Path:
 
 
 def validate_training_config(*, config_path: Path) -> dict:
+    if evaluation.is_evaluation_config(path=config_path):
+        try:
+            config = evaluation.load_evaluation_config(path=config_path)
+        except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
+            raise Blocked(f"Invalid evaluation config: {error}") from error
+        if config["dataset"]["root"] != DATASET_PATH:
+            raise Blocked(
+                f"Vast runs transfer only {DATASET_PATH}; "
+                f"dataset.root is {config['dataset']['root']!r}"
+            )
+        if config_path.read_bytes() != evaluation.CONFIG_PATH.read_bytes():
+            raise Blocked(
+                "Evaluation runs require byte-identical configs/benchmark-evaluation.yaml"
+            )
+        return config
     try:
         config = load_config(path=config_path)
     except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
@@ -112,7 +128,7 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
     write_json(path=directory / "manifest.json", value=manifest)
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
     journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
-                  config_steps=config["num_steps"])
+                  config_steps=config.get("num_steps", 0))
     return manifest, state, config
 
 

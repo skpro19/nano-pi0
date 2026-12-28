@@ -105,7 +105,12 @@ else
     entrypoint=scripts/benchmark_followup.py
   else
     test "$?" -eq 1 || { echo "ERROR: cannot compare follow-up config" >&2; exit 1; }
-    entrypoint=scripts/train.py
+    if cmp -s "$TRAIN_CONFIG" configs/benchmark-evaluation.yaml; then
+      entrypoint=scripts/benchmark_evaluation.py
+    else
+      test "$?" -eq 1 || { echo "ERROR: cannot compare evaluation config" >&2; exit 1; }
+      entrypoint=scripts/train.py
+    fi
   fi
 fi
 

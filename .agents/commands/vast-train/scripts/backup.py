@@ -5,8 +5,10 @@ import argparse
 import glob
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -15,9 +17,21 @@ import yaml
 
 from workflow_common import BUCKET, CHECKPOINT_BASE, REGION, REPO, RUNS_BASE, atomic_write, digest
 
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from nano_pi0.benchmarking import paired_analysis
+
 
 BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
 FOLLOWUP_CONFIG = REPO / "configs/benchmark-followup.yaml"
+
+
+def _evaluation_config(config_path: Path):
+    """Detect evaluation-only configs without importing the torch-based framework."""
+    raw = yaml.safe_load(Path(config_path).read_text())
+    if isinstance(raw, dict) and raw.get("kind") == "evaluation":
+        return raw
+    return None
 
 
 def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
@@ -49,7 +63,19 @@ def _has_files(path: Path) -> bool:
 
 
 def discover(*, config_path: Path) -> str:
-    """Wait for both a saved checkpoint and TensorBoard output for exactly one run."""
+    """Wait for the artifact that marks exactly one ready run for its config mode."""
+    config = _evaluation_config(config_path)
+    if config is not None:
+        root = REPO / config["output_dir"]
+        ready = sorted(
+            path.name for path in root.iterdir()
+            if path.is_dir() and (path / "protocol.json").is_file()
+        ) if root.is_dir() else []
+        if len(ready) > 1:
+            raise RuntimeError(f"Expected one ready evaluation directory, found {len(ready)}")
+        if not ready:
+            raise RuntimeError("Evaluation run is not ready: waiting for protocol artifact")
+        return ready[0]
     checkpoint_dir, log_dir, _ = _config_roots(config_path)
     names = set()
     for root in (checkpoint_dir, log_dir):
@@ -91,8 +117,57 @@ def _final_proof(*, latest: Path, config_path: Path, run_name: str) -> dict:
             "config_sha256": digest(config_path)}
 
 
+def _sync_evaluation(*, config_path: Path, run_name: str,
+                     final_proof: Path | None) -> None:
+    """Sync evaluation artifacts and publish proof only after key uploads succeed."""
+    config = _evaluation_config(config_path)
+    if config is None:
+        raise RuntimeError("Expected an evaluation config")
+    source = REPO / config["output_dir"] / run_name
+    if not source.is_dir():
+        raise RuntimeError(f"Missing evaluation run directory: {source}")
+    required = ("evaluation.json", "results.json", "analysis.json", "checksums.json",
+                "protocol.json")
+    bucket = _bucket()
+    destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/evaluation/"
+    if final_proof is not None:
+        missing = [name for name in required if not (source / name).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"Evaluation final artifacts missing: {', '.join(missing)}"
+            )
+        proof = {
+            "mode": "evaluation",
+            "run_name": run_name,
+            "source_run_id": config["run_id"],
+            "config_sha256": digest(config_path),
+            "evaluation_sha256": digest(source / "evaluation.json"),
+            "results_sha256": digest(source / "results.json"),
+            "analysis_sha256": digest(source / "analysis.json"),
+            "checksums_sha256": digest(source / "checksums.json"),
+            "protocol_sha256": digest(source / "protocol.json"),
+        }
+        for name in required:
+            _aws("s3", "cp", str(source / name), destination + name, "--only-show-errors")
+    _aws("s3", "sync", str(source), destination, "--exclude", "*.tmp", "--only-show-errors")
+    _aws("s3", "cp", str(config_path),
+         f"s3://{bucket}/{RUNS_BASE}/{run_name}/evaluation-config.yaml", "--only-show-errors")
+    control_dir = config_path.parent
+    for name in ("training-log-tail.txt", "failure-resources.txt"):
+        log_source = control_dir / "logs" / name
+        if log_source.is_file():
+            _aws("s3", "cp", str(log_source),
+                 f"s3://{bucket}/{RUNS_BASE}/{run_name}/{name}", "--only-show-errors")
+    if final_proof is not None:
+        atomic_write(path=final_proof, text=json.dumps(proof) + "\n")
+
+
 def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -> None:
     """Publish a proof only after all completed-run uploads succeed."""
+    if _evaluation_config(config_path) is not None:
+        _sync_evaluation(config_path=config_path, run_name=run_name,
+                         final_proof=final_proof)
+        return
     checkpoint_dir, log_dir, _ = _config_roots(config_path)
     bucket = _bucket()
     checkpoint_source = checkpoint_dir / run_name
@@ -132,6 +207,20 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
         atomic_write(path=final_proof, text=json.dumps(proof) + "\n")
 
 
+def _s3_bytes(uri: str) -> bytes:
+    """Read one bounded report object streamed from S3 for semantic verification."""
+    region = os.environ.get("AWS_REGION", REGION)
+    result = subprocess.run(
+        ["aws", "s3", "cp", uri, "-", "--only-show-errors", "--region", region],
+        capture_output=True,
+        check=False,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"could not download {uri}")
+    return result.stdout
+
+
 def _s3_digest(uri: str) -> str:
     """Hash binary stdout in bounded memory and reject even a late AWS failure."""
     region = os.environ.get("AWS_REGION", REGION)
@@ -143,8 +232,574 @@ def _s3_digest(uri: str) -> str:
     return checksum
 
 
+def _protocol_fingerprint(protocol: dict) -> str:
+    payload = {key: value for key, value in protocol.items() if key != "fingerprint"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _trial_seed(*, base_seed, task, episode, repeat, stream):
+    key = repr((base_seed, task, episode, repeat, stream))
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:4], "big")
+
+
+def _expected_protocol_blocks(config: dict) -> list[dict]:
+    entries = [
+        {
+            "name": item["name"],
+            "filename": item["filename"],
+            "sha256": item["sha256"],
+            "step": item["step"],
+        }
+        for item in config["checkpoints"]
+    ]
+    pairs = [(entry, seed) for entry in entries for seed in config["base_seeds"]]
+    random.Random(config["block_order_seed"]).shuffle(pairs)
+    blocks = []
+    for index, (entry, seed) in enumerate(pairs):
+        first = "sequential" if index % 2 == 0 else "batched"
+        blocks.append({
+            "block": index,
+            "checkpoint": entry["name"],
+            "checkpoint_filename": entry["filename"],
+            "checkpoint_sha256": entry["sha256"],
+            "checkpoint_step": entry["step"],
+            "base_seed": seed,
+            "order": [first, "batched" if first == "sequential" else "sequential"],
+        })
+    return blocks
+
+
+def _trial_key(trial: dict) -> tuple:
+    return tuple(trial.get(key) for key in (
+        "task", "episode", "repeat", "env_seed", "policy_seed"
+    ))
+
+
+def _validate_protocol_jobs(*, block: dict, config: dict) -> str | None:
+    jobs = block.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) != 40:
+        return f"block {block.get('block')} must contain 40 jobs"
+    keys = [_trial_key(job) for job in jobs if isinstance(job, dict)]
+    if len(keys) != 40 or len(set(keys)) != 40:
+        return f"block {block.get('block')} jobs must be unique full mappings"
+    tasks = config["dataset"]["tasks"]
+    base_seed = block.get("base_seed")
+    for job in jobs:
+        if set(job) != set(("task", "episode", "repeat", "env_seed", "policy_seed")):
+            return f"block {block.get('block')} job keys invalid"
+        if job["task"] not in tasks:
+            return f"block {block.get('block')} job task invalid"
+        expected_env = _trial_seed(
+            base_seed=base_seed,
+            task=job["task"],
+            episode=job["episode"],
+            repeat=0,
+            stream="env",
+        )
+        expected_policy = _trial_seed(
+            base_seed=base_seed,
+            task=job["task"],
+            episode=job["episode"],
+            repeat=job["repeat"],
+            stream="policy",
+        )
+        if job["env_seed"] != expected_env or job["policy_seed"] != expected_policy:
+            return f"block {block.get('block')} job seeds do not match frozen derivation"
+    for task in tasks:
+        task_jobs = [job for job in jobs if job["task"] == task]
+        if len(task_jobs) != 10:
+            return f"block {block.get('block')} task {task} must have 10 trials"
+        starts = {(job["task"], job["episode"]) for job in task_jobs}
+        if len(starts) != 5:
+            return f"block {block.get('block')} task {task} must have 5 starts"
+        if any(job["repeat"] not in (0, 1) for job in task_jobs):
+            return f"block {block.get('block')} task {task} repeat invalid"
+        for task_key, episode in starts:
+            repeats = sorted(
+                job["repeat"] for job in task_jobs
+                if job["task"] == task_key and job["episode"] == episode
+            )
+            if repeats != [0, 1]:
+                return (
+                    f"block {block.get('block')} task {task} start {episode} "
+                    "must have repeats 0 and 1 once each"
+                )
+    return None
+
+
+def _validate_raw_block(*, raw: dict, protocol_block: dict, config: dict) -> str | None:
+    for field in (
+        "block",
+        "checkpoint",
+        "checkpoint_sha256",
+        "checkpoint_step",
+        "base_seed",
+        "order",
+    ):
+        if raw.get(field) != protocol_block.get(field):
+            return f"block {protocol_block['block']} field {field} mismatch"
+    if raw.get("complete") is not True:
+        return f"block {protocol_block['block']} is not complete"
+    cases = raw.get("cases", {})
+    job_keys = {_trial_key(job) for job in protocol_block["jobs"]}
+    arm_keys = {}
+    for method in ("sequential", "batched"):
+        case = cases.get(method)
+        if not isinstance(case, dict):
+            return f"block {protocol_block['block']} missing {method} case"
+        expected_width = 1 if method == "sequential" else 16
+        expected_batch = 1 if method == "sequential" else 16
+        if (
+            case.get("complete") is not True
+            or case.get("status") != "complete"
+            or case.get("method") != method
+            or case.get("width") != expected_width
+            or case.get("batch_size") != expected_batch
+            or case.get("block") != protocol_block["block"]
+            or case.get("checkpoint") != protocol_block["checkpoint"]
+            or case.get("checkpoint_sha256") != protocol_block["checkpoint_sha256"]
+            or case.get("base_seed") != protocol_block["base_seed"]
+            or case.get("order") != protocol_block["order"]
+        ):
+            return f"block {protocol_block['block']} {method} case provenance invalid"
+        trials = case.get("trials")
+        if not isinstance(trials, list) or len(trials) != 40:
+            return f"block {protocol_block['block']} {method} must have 40 trials"
+        keys = []
+        for trial in trials:
+            if not isinstance(trial, dict) or type(trial.get("success")) is not bool:
+                return f"block {protocol_block['block']} {method} trial success invalid"
+            if (
+                trial.get("method") != method
+                or trial.get("block") != protocol_block["block"]
+                or trial.get("checkpoint") != protocol_block["checkpoint"]
+                or trial.get("checkpoint_sha256") != protocol_block["checkpoint_sha256"]
+                or trial.get("base_seed") != protocol_block["base_seed"]
+            ):
+                return f"block {protocol_block['block']} {method} trial provenance invalid"
+            keys.append(_trial_key(trial))
+        if len(set(keys)) != 40 or set(keys) != job_keys:
+            return f"block {protocol_block['block']} {method} trial identities mismatch"
+        arm_keys[method] = set(keys)
+    if arm_keys["sequential"] != arm_keys["batched"]:
+        return f"block {protocol_block['block']} arms do not pair identical identities"
+    return None
+
+
+def _verify_evaluation(*, run_name: str, expected_step: int, proof: dict,
+                       config: dict) -> dict:
+    """Require complete, consistent evaluation reports before authorizing cleanup."""
+    bucket = _bucket()
+    result = {
+        "checkpoints": "failed",
+        "tensorboard": "not_applicable: evaluation-only",
+        "evaluation": "failed",
+    }
+    if not isinstance(proof, dict) or proof.get("mode") != "evaluation":
+        result["checkpoints"] = "failed: evaluation proof mode required"
+        return result
+    if proof.get("run_name") != run_name:
+        result["checkpoints"] = "failed: wrong run in final proof"
+        return result
+    if expected_step != 0:
+        result["checkpoints"] = "failed: expected evaluation step target 0"
+        return result
+    resolved_config = os.environ.get("RESOLVED_CONFIG")
+    if not resolved_config or not Path(resolved_config).is_file():
+        result["checkpoints"] = "failed: trusted local config unavailable"
+        return result
+    if digest(Path(resolved_config)) != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: final proof does not match local config"
+        return result
+    if proof.get("source_run_id") != config.get("run_id"):
+        result["checkpoints"] = "failed: source run mismatch in final proof"
+        return result
+
+    objects = {
+        "config": (f"{RUNS_BASE}/{run_name}/evaluation-config.yaml", "config_sha256"),
+        "evaluation": (f"{RUNS_BASE}/{run_name}/evaluation/evaluation.json",
+                       "evaluation_sha256"),
+        "results": (f"{RUNS_BASE}/{run_name}/evaluation/results.json", "results_sha256"),
+        "analysis": (f"{RUNS_BASE}/{run_name}/evaluation/analysis.json", "analysis_sha256"),
+        "checksums": (f"{RUNS_BASE}/{run_name}/evaluation/checksums.json",
+                      "checksums_sha256"),
+        "protocol": (f"{RUNS_BASE}/{run_name}/evaluation/protocol.json",
+                     "protocol_sha256"),
+    }
+    payloads = {}
+    digests = {}
+    for key, (name, digest_key) in objects.items():
+        try:
+            data = _s3_bytes(f"s3://{bucket}/{name}")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        checksum = hashlib.sha256(data).hexdigest()
+        if checksum != proof.get(digest_key):
+            result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
+            return result
+        payloads[key] = data
+        digests[key] = checksum
+    try:
+        protocol = json.loads(payloads["protocol"])
+        results = json.loads(payloads["results"])
+        analysis = json.loads(payloads["analysis"])
+        checksums = json.loads(payloads["checksums"])
+        report = json.loads(payloads["evaluation"])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result["checkpoints"] = "failed: malformed evaluation JSON artifact"
+        return result
+    if not all(isinstance(item, dict) for item in (
+            protocol, results, analysis, checksums, report)):
+        result["checkpoints"] = "failed: evaluation artifact is not a JSON object"
+        return result
+    fingerprint = _protocol_fingerprint(protocol)
+    if protocol.get("fingerprint") != fingerprint:
+        result["checkpoints"] = "failed: protocol fingerprint does not match contents"
+        return result
+
+    expected_checkpoints = config.get("checkpoints") or []
+    expected_seeds = config.get("base_seeds") or []
+    expected_blocks = len(expected_checkpoints) * len(expected_seeds)
+    expected_block_specs = _expected_protocol_blocks(config=config)
+    protocol_checkpoints = [
+        {
+            "name": item.get("name"),
+            "filename": item.get("filename"),
+            "step": item.get("step"),
+            "sha256": item.get("sha256"),
+            "run_id": item.get("run_id"),
+        }
+        for item in protocol.get("checkpoints", [])
+    ]
+    local_checkpoints = [
+        {
+            "name": item.get("name"),
+            "filename": item.get("filename"),
+            "step": item.get("step"),
+            "sha256": item.get("sha256"),
+            "run_id": config.get("run_id"),
+        }
+        for item in expected_checkpoints
+    ]
+    if protocol_checkpoints != local_checkpoints:
+        result["checkpoints"] = "failed: protocol checkpoints do not match local config"
+        return result
+    frozen = (
+        protocol.get("protocol_format") == 1
+        and protocol.get("study") == "paired sequential versus batched rollout evaluation"
+        and protocol.get("control") == {
+            "method": "sequential", "width": 1, "batch_size": 1}
+        and protocol.get("treatment") == {
+            "method": "batched", "width": 16, "batch_size": 16}
+        and protocol.get("base_seeds") == expected_seeds
+        and protocol.get("block_order_seed") == config.get("block_order_seed")
+        and protocol.get("tolerances") == config.get("tolerances")
+        and protocol.get("trials_per_task") == 10
+        and protocol.get("expected_trials") == 40
+        and protocol.get("warmup_note") == (
+            "one identical full-settings single-job warmup per method per checkpoint, "
+            "outside timed trials"
+        )
+        and protocol.get("tie_rule") == (
+            "highest score, then higher checkpoint global_step, then checkpoint name"
+        )
+    )
+    if not frozen:
+        result["checkpoints"] = "failed: protocol frozen settings mismatch"
+        return result
+    protocol_blocks = protocol.get("blocks", [])
+    if not isinstance(protocol_blocks, list) or len(protocol_blocks) != expected_blocks:
+        result["checkpoints"] = "failed: protocol block count mismatch"
+        return result
+    job_schedule = None
+    for pblock, expected in zip(protocol_blocks, expected_block_specs):
+        for field in expected:
+            if pblock.get(field) != expected[field]:
+                result["checkpoints"] = "failed: protocol block assignment mismatch"
+                return result
+        issue = _validate_protocol_jobs(block=pblock, config=config)
+        if issue is not None:
+            result["checkpoints"] = f"failed: {issue}"
+            return result
+        schedule = [
+            (job["task"], job["episode"], job["repeat"])
+            for job in pblock["jobs"]
+        ]
+        if job_schedule is None:
+            job_schedule = schedule
+        elif schedule != job_schedule:
+            result["checkpoints"] = (
+                "failed: protocol held-out episode schedule differs across blocks"
+            )
+            return result
+    if (
+        results.get("protocol_fingerprint") != fingerprint
+        or results.get("protocol") != protocol
+        or results.get("status") != "complete"
+    ):
+        result["checkpoints"] = "failed: results protocol or status invalid"
+        return result
+    coverage = results.get("coverage", {})
+    if (
+        coverage.get("ok") is not True
+        or coverage.get("issues") != []
+        or coverage.get("blocks_expected") != expected_blocks
+        or coverage.get("blocks_complete") != expected_blocks
+        or coverage.get("pairs") != expected_blocks * 40
+    ):
+        result["checkpoints"] = "failed: results coverage is incomplete"
+        return result
+    blocks = results.get("blocks", [])
+    if not isinstance(blocks, list) or len(blocks) != expected_blocks or any(
+        not isinstance(block, dict)
+        or block.get("complete") is not True
+        or block.get("protocol_fingerprint") != fingerprint
+        for block in blocks
+    ):
+        result["checkpoints"] = "failed: results blocks are incomplete or inconsistent"
+        return result
+
+    required_files = {"results.json", "warmup.json"} | {
+        f"blocks/block-{index:02d}.json" for index in range(expected_blocks)
+    }
+    if (
+        checksums.get("algorithm") != "sha256"
+        or not isinstance(checksums.get("files"), dict)
+        or not required_files <= set(checksums["files"])
+        or checksums["files"].get("results.json") != digests["results"]
+    ):
+        result["checkpoints"] = "failed: checksums manifest is incomplete"
+        return result
+    base_uri = f"s3://{bucket}/{RUNS_BASE}/{run_name}/evaluation/"
+    fetched = {"results.json": payloads["results"]}
+    for relative in sorted(required_files - {"results.json"}):
+        try:
+            data = _s3_bytes(base_uri + relative)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        if hashlib.sha256(data).hexdigest() != checksums["files"][relative]:
+            result["checkpoints"] = f"failed: SHA-256 mismatch for evaluation/{relative}"
+            return result
+        fetched[relative] = data
+    for relative, expected in sorted(checksums["files"].items()):
+        if relative in fetched:
+            continue
+        try:
+            data = _s3_bytes(base_uri + relative)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        if hashlib.sha256(data).hexdigest() != expected:
+            result["checkpoints"] = f"failed: SHA-256 mismatch for evaluation/{relative}"
+            return result
+    raw_blocks = {}
+    for index in range(expected_blocks):
+        relative = f"blocks/block-{index:02d}.json"
+        try:
+            raw = json.loads(fetched[relative])
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            result["checkpoints"] = f"failed: malformed {relative}"
+            return result
+        if not isinstance(raw, dict):
+            result["checkpoints"] = f"failed: {relative} is not an object"
+            return result
+        issue = _validate_raw_block(
+            raw=raw,
+            protocol_block=protocol_blocks[index],
+            config=config,
+        )
+        if issue is not None:
+            result["checkpoints"] = f"failed: {issue}"
+            return result
+        raw_blocks[index] = raw
+    results_blocks = {block.get("block"): block for block in blocks}
+    if set(results_blocks) != set(range(expected_blocks)) or any(
+        results_blocks[index] != raw_blocks[index] for index in range(expected_blocks)
+    ):
+        result["checkpoints"] = "failed: results blocks differ from checksummed raw blocks"
+        return result
+    try:
+        warmup = json.loads(fetched["warmup.json"])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result["checkpoints"] = "failed: malformed warmup.json"
+        return result
+    checkpoint_names = {item["name"] for item in expected_checkpoints}
+    if (
+        not isinstance(warmup, list)
+        or not all(isinstance(item, dict) for item in warmup)
+        or {item.get("checkpoint") for item in warmup} != checkpoint_names
+        or any(
+            not isinstance(item.get("sequential_s"), (int, float))
+            or isinstance(item.get("sequential_s"), bool)
+            or not isinstance(item.get("batched_s"), (int, float))
+            or isinstance(item.get("batched_s"), bool)
+            for item in warmup
+        )
+    ):
+        result["checkpoints"] = "failed: warmup coverage invalid"
+        return result
+    allowed_decisions = {
+        "within_tolerances",
+        "ranking_useful_scores_biased",
+        "unacceptable_bias_or_regret",
+        "inconclusive",
+    }
+    if (
+        report.get("mode") != "evaluation"
+        or report.get("run_name") != run_name
+        or report.get("source_run_id") != config.get("run_id")
+        or report.get("status") != "complete"
+        or report.get("protocol_fingerprint") != fingerprint
+        or report.get("decision") not in allowed_decisions
+        or report.get("coverage", {}).get("ok") is not True
+    ):
+        result["checkpoints"] = "failed: evaluation report content invalid"
+        return result
+    if (
+        report.get("results_sha256") != digests["results"]
+        or report.get("analysis_sha256") != digests["analysis"]
+        or report.get("checksums_sha256") != digests["checksums"]
+        or report.get("protocol_sha256") != digests["protocol"]
+    ):
+        result["checkpoints"] = "failed: evaluation report cross-artifact hash mismatch"
+        return result
+    report_checkpoints = [
+        {
+            "name": item.get("name"),
+            "filename": item.get("filename"),
+            "step": item.get("step"),
+            "sha256": item.get("sha256"),
+        }
+        for item in report.get("checkpoints", [])
+    ]
+    local_report_checkpoints = [
+        {
+            "name": item.get("name"),
+            "filename": item.get("filename"),
+            "step": item.get("step"),
+            "sha256": item.get("sha256"),
+        }
+        for item in expected_checkpoints
+    ]
+    if report_checkpoints != local_report_checkpoints:
+        result["checkpoints"] = "failed: evaluation report checkpoints mismatch"
+        return result
+    if analysis.get("tolerances") != config.get("tolerances"):
+        result["checkpoints"] = "failed: analysis tolerances mismatch"
+        return result
+    analysis_gates = analysis.get("gates", {})
+    report_gates = report.get("gates", {})
+    mandatory_gates = {
+        "coverage", "mean_bias", "checkpoint_bias", "selection_regret", "ranking"
+    }
+    if (
+        not isinstance(analysis_gates, dict)
+        or not isinstance(report_gates, dict)
+        or set(analysis_gates) != mandatory_gates
+        or set(report_gates) != mandatory_gates
+        or any(
+            not isinstance(analysis_gates[name], dict)
+            or analysis_gates[name].get("status") != report_gates[name]
+            for name in mandatory_gates
+        )
+        or analysis_gates["coverage"].get("status") != "pass"
+    ):
+        result["checkpoints"] = "failed: analysis gates disagree with evaluation report"
+        return result
+    try:
+        recomputed = paired_analysis.analyze_results(results=results)
+    except (KeyError, TypeError, ValueError):
+        result["checkpoints"] = "failed: analysis could not be recomputed from results"
+        return result
+    recomputed_gates = {
+        name: gate["status"] for name, gate in recomputed.get("gates", {}).items()
+    }
+    recomputed_ranking = recomputed.get("ranking", {})
+    analysis_ranking = analysis.get("ranking")
+    if (
+        set(recomputed_gates) != mandatory_gates
+        or set(analysis_gates) != mandatory_gates
+        or set(report_gates) != mandatory_gates
+        or any(
+            analysis_gates[name].get("status") != recomputed_gates[name]
+            or report_gates[name] != recomputed_gates[name]
+            for name in mandatory_gates
+        )
+        or recomputed.get("decision") not in allowed_decisions
+        or analysis.get("decision") != recomputed["decision"]
+        or report.get("decision") != recomputed["decision"]
+        or analysis.get("protocol_fingerprint") != fingerprint
+        or analysis.get("coverage", {}).get("ok") is not True
+        or recomputed.get("coverage", {}).get("ok") is not True
+        or not isinstance(analysis_ranking, dict)
+        or analysis_ranking.get("agreement") != recomputed_ranking.get("agreement")
+        or analysis_ranking.get("applicable") != recomputed_ranking.get("applicable")
+        or not isinstance(recomputed_ranking.get("agreement"), bool)
+    ):
+        result["checkpoints"] = "failed: analysis gates do not match recomputed results"
+        return result
+    tau_analysis = analysis_ranking.get("tau_b")
+    tau_recomputed = recomputed_ranking.get("tau_b")
+    if (tau_analysis is None) != (tau_recomputed is None) or (
+        tau_analysis is not None
+        and not math.isclose(
+            float(tau_analysis), float(tau_recomputed), rel_tol=0.0, abs_tol=1e-9
+        )
+    ):
+        result["checkpoints"] = "failed: ranking tau-b does not match recomputed results"
+        return result
+    mean_analysis = analysis.get("mean_bias_pp")
+    mean_recomputed = recomputed.get("mean_bias_pp")
+    regret_analysis = (analysis.get("selection") or {}).get("regret_pp")
+    regret_recomputed = (recomputed.get("selection") or {}).get("regret_pp")
+    if (
+        not math.isclose(
+            float(mean_analysis), float(mean_recomputed), rel_tol=0.0, abs_tol=1e-9
+        )
+        or not math.isclose(
+            float(regret_analysis), float(regret_recomputed), rel_tol=0.0, abs_tol=1e-9
+        )
+    ):
+        result["checkpoints"] = "failed: analysis summary does not match recomputed results"
+        return result
+    result["checkpoints"] = "verified evaluation config and report artifacts"
+    result["evaluation"] = (
+        "verified complete paired results, analysis, protocol and checksums"
+    )
+    return result
+
+
 def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
     """Bind streamed S3 bytes to the SSH proof and the local training target."""
+    resolved_config = os.environ.get("RESOLVED_CONFIG")
+    local_evaluation = None
+    if resolved_config:
+        path = Path(resolved_config)
+        if path.is_file():
+            local_evaluation = _evaluation_config(path)
+    proof_evaluation = isinstance(proof, dict) and proof.get("mode") == "evaluation"
+    if local_evaluation is not None or proof_evaluation:
+        if local_evaluation is None:
+            return {
+                "checkpoints": "failed: evaluation proof rejected for training config",
+                "tensorboard": "not_applicable: evaluation-only",
+                "evaluation": "failed",
+            }
+        if not proof_evaluation:
+            return {
+                "checkpoints": "failed: evaluation proof mode required for evaluation config",
+                "tensorboard": "not_applicable: evaluation-only",
+                "evaluation": "failed",
+            }
+        return _verify_evaluation(
+            run_name=run_name,
+            expected_step=expected_step,
+            proof=proof,
+            config=local_evaluation,
+        )
     bucket = _bucket()
     result = {"checkpoints": "failed", "tensorboard": "failed"}
     if not isinstance(proof, dict) or proof.get("run_name") != run_name:
@@ -225,7 +880,11 @@ def main(*, argv: list[str] | None = None) -> int:
             result = verify(run_name=args.run_name, expected_step=args.expected_step,
                             proof=json.loads(args.proof))
             print(json.dumps(result))
-            return 0 if result["checkpoints"].startswith("verified") and result["tensorboard"].startswith("verified") else 1
+            artifacts_verified = (
+                result["tensorboard"].startswith("verified")
+                or result.get("evaluation", "").startswith("verified")
+            )
+            return 0 if result["checkpoints"].startswith("verified") and artifacts_verified else 1
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

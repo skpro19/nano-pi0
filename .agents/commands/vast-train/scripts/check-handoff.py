@@ -21,7 +21,7 @@ import time
 SETUP_KEYS = (
     "INSTANCE_ID", "SSH_HOST", "SSH_PORT", "SSH_KNOWN_HOSTS", "TB_URL",
     "TB_SESSION", "WATCHER_PID", "REMOTE_PROJECT", "REMOTE_STATE",
-    "TRAIN_SESSION", "REPO",
+    "TRAIN_SESSION", "REPO", "EVALUATION_ONLY",
 )
 REMOTE_KEYS = (
     "run_status", "run_name", "completed", "failed", "train_session", "backup_session",
@@ -121,13 +121,19 @@ def command_condition(*, deadline: Deadline, args: list[str], detail: str) -> di
 
 def check_once(*, run_dir: Path, config: dict[str, str], deadline: Deadline) -> dict:
     checks = {"watcher": watcher_condition(run_dir=run_dir, config=config)}
-    checks["tb_forward"] = command_condition(
-        deadline=deadline, args=["tmux", "has-session", "-t", "=" + config["TB_SESSION"]],
-        detail="Recorded TensorBoard forwarding session exists")
-    checks["tensorboard"] = command_condition(
-        deadline=deadline, args=["curl", "--silent", "--fail", "--output", os.devnull,
-                                 "--max-time", "5", "--noproxy", "*", config["TB_URL"]],
-        detail="Recorded local TensorBoard URL responds")
+    if config.get("EVALUATION_ONLY") == "yes":
+        checks["tb_forward"] = condition(
+            status="passed", detail="TensorBoard forwarding not required for evaluation-only run")
+        checks["tensorboard"] = condition(
+            status="passed", detail="Evaluation-only run has no TensorBoard metrics")
+    else:
+        checks["tb_forward"] = command_condition(
+            deadline=deadline, args=["tmux", "has-session", "-t", "=" + config["TB_SESSION"]],
+            detail="Recorded TensorBoard forwarding session exists")
+        checks["tensorboard"] = command_condition(
+            deadline=deadline, args=["curl", "--silent", "--fail", "--output", os.devnull,
+                                     "--max-time", "5", "--noproxy", "*", config["TB_URL"]],
+            detail="Recorded local TensorBoard URL responds")
     repo = Path(config["REPO"] or run_dir.parent.parent)
     known_hosts = Path(config["SSH_KNOWN_HOSTS"] or str(run_dir / "known_hosts"))
     if not known_hosts.is_absolute():

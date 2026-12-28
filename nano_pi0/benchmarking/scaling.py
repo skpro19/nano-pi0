@@ -40,16 +40,20 @@ def evaluate_parallel(
     settings,
     width,
     batch_size,
-    capture_first=False):
+    capture_first=False,
+    batch_log=None):
     """Run one parallel schedule, optionally returning each job's first prefix."""
-    return parallel.evaluate_parallel(
-        policy=policy,
-        jobs=jobs,
-        settings=settings,
-        width=width,
-        batch_size=batch_size,
-        capture_first=capture_first,
-    )
+    kwargs = {
+        "policy": policy,
+        "jobs": jobs,
+        "settings": settings,
+        "width": width,
+        "batch_size": batch_size,
+        "capture_first": capture_first,
+    }
+    if batch_log is not None:
+        kwargs["batch_log"] = batch_log
+    return parallel.evaluate_parallel(**kwargs)
 
 
 def sample_resources():
@@ -159,15 +163,21 @@ def _resolve_captured_prefixes(*, state, results, jobs):
     return None
 
 
-def _run_sequential(*, policy, jobs, settings):
+def _run_sequential(*, policy, jobs, settings, batch_log=None):
     """Instrument only this sequential call and return results plus first prefixes."""
     original_predict = rollout.predict_action_chunk
     original_open = getattr(rollout, "open_episode", None)
     original_run = getattr(rollout, "run_episode", None)
-    state = {"first": [], "all": [], "boundary": False, "take": True}
+    state = {"first": [], "all": [], "boundary": False, "take": True, "job_index": -1}
 
     def predict_wrapper(*args, **kwargs):
         result = original_predict(*args, **kwargs)
+        if batch_log is not None:
+            batch_log.append({
+                "call": len(batch_log),
+                "batch_size": 1,
+                "job_indices": [max(state["job_index"], 0)],
+            })
         # Do not copy subsequent GPU predictions to the host for instrumentation.
         if state["boundary"] and not state["take"]:
             return result
@@ -181,11 +191,14 @@ def _run_sequential(*, policy, jobs, settings):
     def open_wrapper(*args, **kwargs):
         state["boundary"] = True
         state["take"] = True
+        if original_run is None:
+            state["job_index"] += 1
         return original_open(*args, **kwargs)
 
     def run_wrapper(*args, **kwargs):
         state["boundary"] = True
         state["take"] = True
+        state["job_index"] += 1
         return original_run(*args, **kwargs)
 
     with ExitStack() as stack:
@@ -248,7 +261,7 @@ def _summarize_resources(*, samples):
     }
 
 
-def _run_case(*, block, width, config, policy, jobs):
+def _run_case(*, block, width, config, policy, jobs, batch_log=None):
     """Measure one full case and convert failures into complete error records."""
     mode = "sequential" if width == SEQUENTIAL_WIDTH else "parallel"
     batch_size = 1 if width == SEQUENTIAL_WIDTH else width
@@ -267,16 +280,20 @@ def _run_case(*, block, width, config, policy, jobs):
                     policy=policy,
                     jobs=jobs,
                     settings=settings,
+                    batch_log=batch_log,
                 )
             else:
-                raw_results = evaluate_parallel(
-                    policy=policy,
-                    jobs=jobs,
-                    settings=settings,
-                    width=width,
-                    batch_size=batch_size,
-                    capture_first=True,
-                )
+                kwargs = {
+                    "policy": policy,
+                    "jobs": jobs,
+                    "settings": settings,
+                    "width": width,
+                    "batch_size": batch_size,
+                    "capture_first": True,
+                }
+                if batch_log is not None:
+                    kwargs["batch_log"] = batch_log
+                raw_results = evaluate_parallel(**kwargs)
                 captured = None
                 raw_results = list(raw_results)
             _synchronize()

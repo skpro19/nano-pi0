@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import yaml
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / '.agents/commands/vast-train/scripts'
@@ -40,6 +42,8 @@ class BackupTest(unittest.TestCase):
         self.enterContext(mock.patch.object(backup, 'FOLLOWUP_CONFIG', self.followup))
         self.evaluation = self.root / 'configs/benchmark-evaluation.yaml'
         self.evaluation.write_bytes(b'# evaluation\n' + self.config.read_bytes())
+        self.dataloader = self.root / 'configs/benchmark-dataloader.yaml'
+        self.dataloader.write_bytes(b'# dataloader\n' + self.config.read_bytes())
         self.latest = self.root / 'checkpoints/run/latest.pt'
         self.latest.parent.mkdir(parents=True)
         self.events = self.root / 'runs/run/events.tfevents'
@@ -74,7 +78,8 @@ printf '%s\\n' "$@" > "$ROOT/args"
 ''')
         for entrypoint, source in [('train', self.config), ('benchmark_rollouts', self.benchmark),
                                    ('benchmark_followup', self.followup),
-                                   ('benchmark_evaluation', self.evaluation)]:
+                                   ('benchmark_evaluation', self.evaluation),
+                                   ('benchmark_dataloader', self.dataloader)]:
             self.config.write_bytes(source.read_bytes())
             result = subprocess.run(['bash', '-c', runner], capture_output=True, text=True,
                                     env={**os.environ, 'TRAIN_CONFIG': str(self.config)}, timeout=5)
@@ -146,6 +151,113 @@ printf '%s\\n' "$@" > "$ROOT/args"
             self.assertIn('baseline.json', result['checkpoints'])
             self.assertIn('failed', result['tensorboard'])
             events.assert_called_once()
+
+    def _suite_fixture(self):
+        """Create one complete suite artifact root for backup proof checks."""
+        project = self.root / 'suite-project'
+        output = project / 'outputs/dataloader/run'
+        cases_dir = output / 'cases'
+        cases_dir.mkdir(parents=True)
+        config = self.control / 'suite-config.yaml'
+        raw = {
+            'kind': 'dataloader',
+            'workload': 'configs/benchmark-rollouts.yaml',
+            'workload_sha256': '0' * 64,
+            'schedule_seed': 2026,
+            'steps_per_case': 2,
+            'worker_counts': [0, 2],
+            'pin_memory_options': [True],
+            'persistent_worker_options': [False, True],
+            'output_dir': 'outputs/dataloader',
+            'tensorboard_log_dir': 'outputs/tensorboard',
+        }
+        config.write_text(yaml.safe_dump(raw))
+        from nano_pi0.benchmarking import dataloader
+        case_ids = [
+            case['id'] for case in dataloader.scheduled_cases(
+                worker_counts=raw['worker_counts'],
+                pin_memory_options=raw['pin_memory_options'],
+                persistent_worker_options=raw['persistent_worker_options'],
+                schedule_seed=raw['schedule_seed'],
+                seed=0,
+            )
+        ]
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        (output / 'protocol.json').write_text(json.dumps({
+            'run_name': 'run',
+            'config_sha256': config_sha,
+            'steps_per_case': 2,
+        }))
+        records = [
+            {
+                'id': case_id,
+                'status': 'complete',
+                'triple': {'num_workers': 0, 'pin_memory': True, 'persistent_workers': False},
+                'total_wall_s': 10.0 + index,
+                'training_only_s': 8.0 + index,
+                'samples_per_s': 100.0 + index,
+                'validation_s': 1.0,
+                'checkpoint_s': 0.5,
+                'rollout_s': 0.5,
+                'rollout_simulator_steps': 100,
+                'peak_host_memory_mib': 2048.0,
+                'epochs_crossed': 1,
+            }
+            for index, case_id in enumerate(case_ids)
+        ]
+        (output / 'cases.jsonl').write_text(''.join(
+            json.dumps(record) + '\n' for record in records
+        ))
+        (output / 'analysis.json').write_text(json.dumps(dataloader.analyze_records(
+            records=records,
+            expected_cases=len(case_ids),
+            run_name='run',
+        )))
+        (output / 'report.html').write_text('<html></html>\n')
+        entries = []
+        for name in ('protocol.json', 'cases.jsonl', 'analysis.json', 'report.html'):
+            checksum = hashlib.sha256((output / name).read_bytes()).hexdigest()
+            entries.append(f'{checksum}  {name}')
+        (output / 'SHA256SUMS').write_text('\n'.join(entries) + '\n')
+        proof = self.state / 'suite-proof'
+        return project, output, config, proof
+
+    def test_dataloader_sync_and_verify_require_complete_suite_evidence(self):
+        project, output, config, proof = self._suite_fixture()
+        with mock.patch.object(backup, 'REPO', project), \
+                mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=config, run_name='run', final_proof=proof)
+            self.assertTrue(proof.is_file())
+            self.assertEqual(json.loads(proof.read_text())['mode'], 'dataloader')
+            aws.assert_any_call(
+                's3', 'cp', str(config),
+                f's3://{backup._bucket()}/runs/run/dataloader-config.yaml',
+                '--only-show-errors',
+            )
+        data = json.loads(proof.read_text())
+        files = {
+            'dataloader-config.yaml': config.read_bytes(),
+            'dataloader/protocol.json': (output / 'protocol.json').read_bytes(),
+            'dataloader/cases.jsonl': (output / 'cases.jsonl').read_bytes(),
+            'dataloader/analysis.json': (output / 'analysis.json').read_bytes(),
+            'dataloader/report.html': (output / 'report.html').read_bytes(),
+            'dataloader/SHA256SUMS': (output / 'SHA256SUMS').read_bytes(),
+        }
+        def bytes_for(uri):
+            for suffix, payload in files.items():
+                if uri.endswith(suffix):
+                    return payload
+            raise RuntimeError(f'unexpected object {uri}')
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(config)), \
+                mock.patch.object(backup, '_s3_bytes', side_effect=bytes_for):
+            result = backup.verify(run_name='run', expected_step=2, proof=data)
+        self.assertTrue(result['checkpoints'].startswith('verified'), result)
+        self.assertTrue(result['dataloader'].startswith('verified'), result)
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(config)), \
+                mock.patch.object(backup, '_s3_bytes', side_effect=bytes_for):
+            bad = dict(data, case_ids=['wrong'])
+            result = backup.verify(run_name='run', expected_step=2, proof=bad)
+        self.assertIn('failed', result['checkpoints'])
 
     def test_delayed_checkpoint_then_retry_exhaustion(self):
         """Real discovery polls must not spend any of the three upload attempts."""

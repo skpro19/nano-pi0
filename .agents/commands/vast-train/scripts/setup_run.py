@@ -18,7 +18,7 @@ from workflow_common import (
 )
 
 sys.path.insert(0, str(REPO))
-from nano_pi0.benchmarking import evaluation
+from nano_pi0.benchmarking import dataloader, evaluation
 from nano_pi0.training.config import dataset_paths, load_config
 
 
@@ -221,8 +221,11 @@ def setup(
     run = state["run"]
     run_dir = Path(run["run_dir"])
     evaluation_only = evaluation.is_evaluation_config(path=config_path)
+    dataloader_suite = dataloader.is_dataloader_config(path=config_path)
     if evaluation_only:
         config = evaluation.load_evaluation_config(path=config_path)
+    elif dataloader_suite:
+        config = dataloader.load_dataloader_config(path=config_path)
     else:
         config = load_config(path=config_path)
     log_path = run_dir / "setup.log"
@@ -273,10 +276,18 @@ def setup(
         "ITERATION_DIR": str(journal.directory),
         "RESOLVED_CONFIG": str(config_path), "DATASET_PATH": DATASET_PATH,
         "EVALUATION_ONLY": "yes" if evaluation_only else "no",
-        "CHECKPOINT_EVERY": (
-            config["checkpoint"]["save_every_n_steps"] if not evaluation_only else 0
+        "BENCHMARK_MODE": (
+            "dataloader" if dataloader_suite else "evaluation" if evaluation_only else "training"
         ),
-        "STEPS": config["num_steps"] if not evaluation_only else 0,
+        "CHECKPOINT_EVERY": (
+            config["workload_config"]["checkpoint"]["save_every_n_steps"]
+            if dataloader_suite
+            else config["checkpoint"]["save_every_n_steps"] if not evaluation_only else 0
+        ),
+        "STEPS": (
+            config["steps_per_case"] if dataloader_suite
+            else config["num_steps"] if not evaluation_only else 0
+        ),
         "S3_BUCKET": BUCKET,
         "S3_CHECKPOINT_BASE": CHECKPOINT_BASE, "S3_RUNS_BASE": RUNS_BASE,
         "AWS_PROFILE": PROFILE, "AWS_REGION": REGION, "WATCHER_ASSUME_STARTED": "yes",

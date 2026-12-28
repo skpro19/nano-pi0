@@ -51,6 +51,7 @@ REMOTE_PROJECT="${REMOTE_PROJECT:-/workspace/nano-pi0}"
 REMOTE_STATE="${REMOTE_STATE:-$REMOTE_PROJECT/.vast-train/state}"
 REMOTE_LOG="${REMOTE_LOG:-$REMOTE_PROJECT/.vast-train/logs/training.log}"
 TRAIN_SESSION="${TRAIN_SESSION:-train}"
+BENCHMARK_MODE="${BENCHMARK_MODE:-training}"
 
 SSH_SESSION="${SSH_SESSION:-}"
 TB_SESSION="${TB_SESSION:-}"
@@ -288,7 +289,11 @@ write_report() {
     echo "outcome: $OUTCOME"
     echo "failure_reason: ${FAILURE_REASON:-none}"
     echo "run_name: ${RUN_NAME:-unknown}"
-    echo "s3_uri: $S3_CKPT_PREFIX/${RUN_NAME:-unknown}/"
+    if [ "$BENCHMARK_MODE" = dataloader ]; then
+      echo "s3_uri: $S3_RUNS_PREFIX/${RUN_NAME:-unknown}/dataloader/"
+    else
+      echo "s3_uri: $S3_CKPT_PREFIX/${RUN_NAME:-unknown}/"
+    fi
     echo "s3_runs_uri: $S3_RUNS_PREFIX/${RUN_NAME:-unknown}/"
     echo "elapsed_seconds: $elapsed"
     echo "offer_price_usd_per_hour: ${OFFER_DPH_TOTAL:-unknown}"

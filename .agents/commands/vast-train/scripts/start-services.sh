@@ -35,13 +35,22 @@ mark_launch_failed() {
 trap mark_launch_failed EXIT
 
 evaluation_only=no
+dataloader_suite=no
 if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-evaluation.yaml; then
   evaluation_only=yes
 fi
+if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-dataloader.yaml; then
+  dataloader_suite=yes
+fi
 if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
   if [ "$evaluation_only" != yes ]; then
-    TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
-      "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard']['log_dir'])")
+    if [ "$dataloader_suite" = yes ]; then
+      TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
+        "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard_log_dir'])")
+    else
+      TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
+        "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard']['log_dir'])")
+    fi
     if ! tmux has-session -t =tensorboard 2>/dev/null; then
       # Pass argv directly; a configured path is data, never shell source.
       tmux new-session -d -s tensorboard -- /root/.local/bin/uv run --locked python \

@@ -78,6 +78,20 @@ class PlanCoreTest(unittest.TestCase):
         path.write_text((PROJECT / "configs/train.yaml").read_text())
         return path
 
+    def test_dataloader_manifest_plan_binds_schedule_and_exact_bytes(self):
+        config = workflow.validate_training_config(
+            config_path=PROJECT / "configs/benchmark-dataloader.yaml")
+        self.assertEqual(len(config["cases"]), 14)
+        self.assertEqual(config["steps_per_case"], 800)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "benchmark-dataloader.yaml"
+            path.write_bytes((PROJECT / "configs/benchmark-dataloader.yaml").read_bytes())
+            self.assertEqual(
+                len(workflow.validate_training_config(config_path=path)["cases"]), 14)
+            path.write_bytes(b"# drift\n" + path.read_bytes())
+            with self.assertRaisesRegex(workflow_common.Blocked, "byte-identical"):
+                workflow.validate_training_config(config_path=path)
+
     def test_plan_rejects_mutable_revision(self):
         with tempfile.TemporaryDirectory() as temp:
             config = self._config_copy(Path(temp))

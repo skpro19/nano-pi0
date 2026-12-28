@@ -27,7 +27,7 @@ from setup_run import handoff, launch, setup
 from supervisor import check_previous, start_supervisor
 
 sys.path.insert(0, str(REPO))
-from nano_pi0.benchmarking import evaluation
+from nano_pi0.benchmarking import dataloader, evaluation
 from nano_pi0.training.config import load_config
 
 ROOT = REPO / ".vast-train-local/runs"
@@ -62,6 +62,21 @@ def new_directory(*, source: Path, root: Path | None = None) -> Path:
 
 
 def validate_training_config(*, config_path: Path) -> dict:
+    if dataloader.is_dataloader_config(path=config_path):
+        try:
+            config = dataloader.load_dataloader_config(path=config_path)
+        except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
+            raise Blocked(f"Invalid dataloader config: {error}") from error
+        if config["dataset"]["root"] != DATASET_PATH:
+            raise Blocked(
+                f"Vast runs transfer only {DATASET_PATH}; "
+                f"dataset.root is {config['dataset']['root']!r}"
+            )
+        if config_path.read_bytes() != dataloader.CONFIG_PATH.read_bytes():
+            raise Blocked(
+                "Dataloader runs require byte-identical configs/benchmark-dataloader.yaml"
+            )
+        return config
     if evaluation.is_evaluation_config(path=config_path):
         try:
             config = evaluation.load_evaluation_config(path=config_path)
@@ -124,6 +139,11 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
         "config": str(snapshot.relative_to(directory)),
         "config_sha256": digest(snapshot),
         "run_timestamp_suffix": "i" + directory.name.rsplit("-", 1)[1],
+        "mode": (
+            "dataloader" if dataloader.is_dataloader_config(path=snapshot)
+            else "evaluation" if evaluation.is_evaluation_config(path=snapshot)
+            else "training"
+        ),
     }
     write_json(path=directory / "manifest.json", value=manifest)
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
@@ -155,8 +175,11 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
     run_name = state.get("remote_run_name")
     if run_name:
         rows.append(f"Run: {run_name}")
-        rows.append(f"S3 checkpoints: s3://{BUCKET}/{CHECKPOINT_BASE}/{run_name}/")
-        rows.append(f"S3 runs: s3://{BUCKET}/{RUNS_BASE}/{run_name}/")
+        if manifest.get("mode") == "dataloader":
+            rows.append(f"S3 dataloader: s3://{BUCKET}/{RUNS_BASE}/{run_name}/dataloader/")
+        else:
+            rows.append(f"S3 checkpoints: s3://{BUCKET}/{CHECKPOINT_BASE}/{run_name}/")
+            rows.append(f"S3 runs: s3://{BUCKET}/{RUNS_BASE}/{run_name}/")
     report = state.get("report", {})
     if report:
         rows.append(f"Outcome: {report.get('outcome')} evidence={report.get('evidence')} "

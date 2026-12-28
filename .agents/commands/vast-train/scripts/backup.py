@@ -19,7 +19,7 @@ from workflow_common import BUCKET, CHECKPOINT_BASE, REGION, REPO, RUNS_BASE, at
 
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from nano_pi0.benchmarking import paired_analysis
+from nano_pi0.benchmarking import dataloader, paired_analysis
 
 
 BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
@@ -32,6 +32,42 @@ def _evaluation_config(config_path: Path):
     if isinstance(raw, dict) and raw.get("kind") == "evaluation":
         return raw
     return None
+
+
+def _dataloader_config(config_path: Path):
+    """Detect a DataLoader suite manifest without importing torch."""
+    raw = yaml.safe_load(Path(config_path).read_text())
+    if isinstance(raw, dict) and raw.get("kind") == "dataloader":
+        return raw
+    return None
+
+
+def _dataloader_case_ids(config: dict) -> list[str]:
+    """Derive the deterministic case IDs bound into a suite manifest."""
+    cases = dataloader.scheduled_cases(
+        worker_counts=config["worker_counts"],
+        pin_memory_options=config["pin_memory_options"],
+        persistent_worker_options=config["persistent_worker_options"],
+        schedule_seed=config["schedule_seed"],
+        seed=0,
+    )
+    return [case["id"] for case in cases]
+
+
+def _dataloader_records(*, path: Path, config: dict) -> list[dict]:
+    records = []
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing dataloader cases file: {path}")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    expected = _dataloader_case_ids(config)
+    ids = [record.get("id") for record in records]
+    if len(records) != len(expected) or set(ids) != set(expected):
+        raise ValueError("Dataloader case records do not match the scheduled case IDs")
+    if any(record.get("status") != "complete" for record in records):
+        raise ValueError("Dataloader suite contains a non-complete case")
+    return records
 
 
 def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
@@ -64,6 +100,18 @@ def _has_files(path: Path) -> bool:
 
 def discover(*, config_path: Path) -> str:
     """Wait for the artifact that marks exactly one ready run for its config mode."""
+    config = _dataloader_config(config_path)
+    if config is not None:
+        root = REPO / config["output_dir"]
+        ready = sorted(
+            path.name for path in root.iterdir()
+            if path.is_dir() and (path / "protocol.json").is_file()
+        ) if root.is_dir() else []
+        if len(ready) > 1:
+            raise RuntimeError(f"Expected one ready dataloader directory, found {len(ready)}")
+        if not ready:
+            raise RuntimeError("Dataloader run is not ready: waiting for protocol artifact")
+        return ready[0]
     config = _evaluation_config(config_path)
     if config is not None:
         root = REPO / config["output_dir"]
@@ -117,6 +165,60 @@ def _final_proof(*, latest: Path, config_path: Path, run_name: str) -> dict:
             "config_sha256": digest(config_path)}
 
 
+def _sync_dataloader(*, config_path: Path, run_name: str,
+                     final_proof: Path | None) -> None:
+    """Sync partial suite evidence and publish proof only after every case completes."""
+    config = _dataloader_config(config_path)
+    if config is None:
+        raise RuntimeError("Expected a dataloader config")
+    source = REPO / config["output_dir"] / run_name
+    if not source.is_dir():
+        raise RuntimeError(f"Missing dataloader run directory: {source}")
+    bucket = _bucket()
+    destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/dataloader/"
+    proof = None
+    if final_proof is not None:
+        required = ("protocol.json", "cases.jsonl", "analysis.json", "report.html", "SHA256SUMS")
+        missing = [name for name in required if not (source / name).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"Dataloader final artifacts missing: {', '.join(missing)}")
+        records = _dataloader_records(path=source / "cases.jsonl", config=config)
+        protocol = json.loads((source / "protocol.json").read_text(encoding="utf-8"))
+        if protocol.get("run_name") != run_name:
+            raise RuntimeError("Dataloader protocol run_name does not match run")
+        if protocol.get("steps_per_case") != config["steps_per_case"]:
+            raise RuntimeError("Dataloader protocol steps do not match manifest")
+        if protocol.get("config_sha256") != digest(config_path):
+            raise RuntimeError("Dataloader protocol config digest does not match snapshot")
+        proof = {
+            "mode": "dataloader",
+            "run_name": run_name,
+            "config_sha256": digest(config_path),
+            "case_steps": config["steps_per_case"],
+            "expected_case_count": len(records),
+            "case_ids": _dataloader_case_ids(config),
+            "protocol_sha256": digest(source / "protocol.json"),
+            "cases_sha256": digest(source / "cases.jsonl"),
+            "analysis_sha256": digest(source / "analysis.json"),
+            "report_sha256": digest(source / "report.html"),
+            "checksums_sha256": digest(source / "SHA256SUMS"),
+        }
+        for name in required:
+            _aws("s3", "cp", str(source / name), destination + name, "--only-show-errors")
+    _aws("s3", "sync", str(source), destination, "--exclude", "*.tmp", "--only-show-errors")
+    _aws("s3", "cp", str(config_path),
+         f"s3://{bucket}/{RUNS_BASE}/{run_name}/dataloader-config.yaml", "--only-show-errors")
+    control_dir = config_path.parent
+    for name in ("training-log-tail.txt", "failure-resources.txt"):
+        log_source = control_dir / "logs" / name
+        if log_source.is_file():
+            _aws("s3", "cp", str(log_source),
+                 f"s3://{bucket}/{RUNS_BASE}/{run_name}/{name}", "--only-show-errors")
+    if final_proof is not None:
+        atomic_write(path=final_proof, text=json.dumps(proof) + "\n")
+
+
 def _sync_evaluation(*, config_path: Path, run_name: str,
                      final_proof: Path | None) -> None:
     """Sync evaluation artifacts and publish proof only after key uploads succeed."""
@@ -164,6 +266,10 @@ def _sync_evaluation(*, config_path: Path, run_name: str,
 
 def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -> None:
     """Publish a proof only after all completed-run uploads succeed."""
+    if _dataloader_config(config_path) is not None:
+        _sync_dataloader(config_path=config_path, run_name=run_name,
+                         final_proof=final_proof)
+        return
     if _evaluation_config(config_path) is not None:
         _sync_evaluation(config_path=config_path, run_name=run_name,
                          final_proof=final_proof)
@@ -385,6 +491,110 @@ def _validate_raw_block(*, raw: dict, protocol_block: dict, config: dict) -> str
     if arm_keys["sequential"] != arm_keys["batched"]:
         return f"block {protocol_block['block']} arms do not pair identical identities"
     return None
+
+
+def _verify_dataloader(*, run_name: str, expected_step: int, proof: dict,
+                       config: dict, config_path: Path) -> dict:
+    """Verify complete suite records and uploaded final artifacts before cleanup."""
+    bucket = _bucket()
+    result = {
+        "checkpoints": "failed",
+        "tensorboard": "not_applicable: dataloader suite uses per-case TensorBoard",
+        "dataloader": "failed",
+    }
+    if not isinstance(proof, dict) or proof.get("mode") != "dataloader":
+        result["checkpoints"] = "failed: dataloader proof mode required"
+        return result
+    if proof.get("run_name") != run_name:
+        result["checkpoints"] = "failed: wrong run in final proof"
+        return result
+    if expected_step != config.get("steps_per_case"):
+        result["checkpoints"] = (
+            f"failed: expected dataloader case steps {config.get('steps_per_case')}")
+        return result
+    if digest(config_path) != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: final proof does not match local config"
+        return result
+    expected_ids = _dataloader_case_ids(config)
+    if (proof.get("case_steps") != config.get("steps_per_case")
+            or proof.get("case_ids") != expected_ids
+            or proof.get("expected_case_count") != len(expected_ids)):
+        result["checkpoints"] = "failed: dataloader proof contract mismatch"
+        return result
+    objects = {
+        "config": (f"{RUNS_BASE}/{run_name}/dataloader-config.yaml", "config_sha256"),
+        "protocol": (f"{RUNS_BASE}/{run_name}/dataloader/protocol.json", "protocol_sha256"),
+        "cases": (f"{RUNS_BASE}/{run_name}/dataloader/cases.jsonl", "cases_sha256"),
+        "analysis": (f"{RUNS_BASE}/{run_name}/dataloader/analysis.json", "analysis_sha256"),
+        "report": (f"{RUNS_BASE}/{run_name}/dataloader/report.html", "report_sha256"),
+        "checksums": (f"{RUNS_BASE}/{run_name}/dataloader/SHA256SUMS", "checksums_sha256"),
+    }
+    payloads = {}
+    digests = {}
+    for key, (name, digest_key) in objects.items():
+        try:
+            data = _s3_bytes(f"s3://{bucket}/{name}")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        checksum = hashlib.sha256(data).hexdigest()
+        if checksum != proof.get(digest_key):
+            result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
+            return result
+        payloads[key] = data
+        digests[key] = checksum
+    try:
+        protocol = json.loads(payloads["protocol"])
+        records = [
+            json.loads(line) for line in payloads["cases"].decode("utf-8").splitlines()
+            if line.strip()
+        ]
+        analysis = json.loads(payloads["analysis"])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result["checkpoints"] = "failed: malformed dataloader JSON artifact"
+        return result
+    if not all(isinstance(item, dict) for item in (protocol, analysis)):
+        result["checkpoints"] = "failed: dataloader artifact is not a JSON object"
+        return result
+    if protocol.get("run_name") != run_name or protocol.get("config_sha256") != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: dataloader protocol provenance mismatch"
+        return result
+    ids = [record.get("id") for record in records]
+    if (len(records) != len(expected_ids) or set(ids) != set(expected_ids)
+            or any(record.get("status") != "complete" for record in records)):
+        result["checkpoints"] = "failed: dataloader case records incomplete or mismatched"
+        return result
+    recomputed = dataloader.analyze_records(
+        records=records,
+        expected_cases=len(expected_ids),
+        run_name=run_name,
+    )
+    if analysis != recomputed:
+        result["checkpoints"] = "failed: dataloader analysis does not match case records"
+        return result
+    checksum_entries = {}
+    for line in payloads["checksums"].decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        checksum, separator, name = line.partition("  ")
+        if not separator or len(checksum) != 64:
+            result["checkpoints"] = "failed: malformed dataloader SHA256SUMS"
+            return result
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts:
+            result["checkpoints"] = "failed: unsafe dataloader SHA256SUMS path"
+            return result
+        checksum_entries[name] = checksum
+    for name in ("protocol.json", "cases.jsonl", "analysis.json", "report.html"):
+        if checksum_entries.get(name) != digests[{
+            "protocol.json": "protocol", "cases.jsonl": "cases",
+            "analysis.json": "analysis", "report.html": "report",
+        }[name]]:
+            result["checkpoints"] = f"failed: dataloader checksum index mismatch for {name}"
+            return result
+    result["checkpoints"] = f"verified dataloader suite config and {len(records)} complete case records"
+    result["dataloader"] = "verified complete cases, analysis, report and SHA256SUMS"
+    return result
 
 
 def _verify_evaluation(*, run_name: str, expected_step: int, proof: dict,
@@ -776,10 +986,35 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
     """Bind streamed S3 bytes to the SSH proof and the local training target."""
     resolved_config = os.environ.get("RESOLVED_CONFIG")
     local_evaluation = None
+    local_dataloader = None
+    local_config_path = None
     if resolved_config:
         path = Path(resolved_config)
         if path.is_file():
+            local_config_path = path
             local_evaluation = _evaluation_config(path)
+            local_dataloader = _dataloader_config(path)
+    proof_dataloader = isinstance(proof, dict) and proof.get("mode") == "dataloader"
+    if local_dataloader is not None or proof_dataloader:
+        if local_dataloader is None or local_config_path is None:
+            return {
+                "checkpoints": "failed: dataloader proof rejected for training config",
+                "tensorboard": "not_applicable: dataloader suite",
+                "dataloader": "failed",
+            }
+        if not proof_dataloader:
+            return {
+                "checkpoints": "failed: dataloader proof mode required for dataloader config",
+                "tensorboard": "not_applicable: dataloader suite",
+                "dataloader": "failed",
+            }
+        return _verify_dataloader(
+            run_name=run_name,
+            expected_step=expected_step,
+            proof=proof,
+            config=local_dataloader,
+            config_path=local_config_path,
+        )
     proof_evaluation = isinstance(proof, dict) and proof.get("mode") == "evaluation"
     if local_evaluation is not None or proof_evaluation:
         if local_evaluation is None:
@@ -883,6 +1118,7 @@ def main(*, argv: list[str] | None = None) -> int:
             artifacts_verified = (
                 result["tensorboard"].startswith("verified")
                 or result.get("evaluation", "").startswith("verified")
+                or result.get("dataloader", "").startswith("verified")
             )
             return 0 if result["checkpoints"].startswith("verified") and artifacts_verified else 1
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as error:

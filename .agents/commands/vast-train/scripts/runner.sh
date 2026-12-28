@@ -96,23 +96,23 @@ export MUJOCO_GL=egl
 export PYOPENGL_PLATFORM=egl
 export TRAIN_CONFIG
 
-# The uploaded config is renamed; only an exact copy selects the benchmark.
-if cmp -s "$TRAIN_CONFIG" configs/benchmark-rollouts.yaml; then
-  entrypoint=scripts/benchmark_rollouts.py
-else
-  test "$?" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
-  if cmp -s "$TRAIN_CONFIG" configs/benchmark-followup.yaml; then
-    entrypoint=scripts/benchmark_followup.py
-  else
-    test "$?" -eq 1 || { echo "ERROR: cannot compare follow-up config" >&2; exit 1; }
-    if cmp -s "$TRAIN_CONFIG" configs/benchmark-evaluation.yaml; then
-      entrypoint=scripts/benchmark_evaluation.py
-    else
-      test "$?" -eq 1 || { echo "ERROR: cannot compare evaluation config" >&2; exit 1; }
-      entrypoint=scripts/train.py
-    fi
+# The uploaded config is renamed; only an exact copy selects a dedicated entrypoint.
+entrypoint=scripts/train.py
+for spec in \
+  "configs/benchmark-rollouts.yaml:scripts/benchmark_rollouts.py" \
+  "configs/benchmark-followup.yaml:scripts/benchmark_followup.py" \
+  "configs/benchmark-evaluation.yaml:scripts/benchmark_evaluation.py" \
+  "configs/benchmark-dataloader.yaml:scripts/benchmark_dataloader.py"; do
+  config_path="${spec%%:*}"
+  script_path="${spec#*:}"
+  cmp -s "$TRAIN_CONFIG" "$config_path"
+  compare_status=$?
+  if [ "$compare_status" -eq 0 ]; then
+    entrypoint="$script_path"
+    break
   fi
-fi
+  test "$compare_status" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
+done
 
 setsid bash -c '
   set -o pipefail

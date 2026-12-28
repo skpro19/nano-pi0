@@ -34,21 +34,27 @@ mark_launch_failed() {
 
 trap mark_launch_failed EXIT
 
+evaluation_only=no
+if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-evaluation.yaml; then
+  evaluation_only=yes
+fi
 if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
-  TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
-    "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard']['log_dir'])")
-  if ! tmux has-session -t =tensorboard 2>/dev/null; then
-    # Pass argv directly; a configured path is data, never shell source.
-    tmux new-session -d -s tensorboard -- /root/.local/bin/uv run --locked python \
-      -m tensorboard.main --logdir "$TB_LOG_DIR" --host 127.0.0.1 --port 6006
+  if [ "$evaluation_only" != yes ]; then
+    TB_LOG_DIR=$(/root/.local/bin/uv run --locked python -c \
+      "import yaml; print(yaml.safe_load(open('$CONTROL/train-config.yaml'))['tensorboard']['log_dir'])")
+    if ! tmux has-session -t =tensorboard 2>/dev/null; then
+      # Pass argv directly; a configured path is data, never shell source.
+      tmux new-session -d -s tensorboard -- /root/.local/bin/uv run --locked python \
+        -m tensorboard.main --logdir "$TB_LOG_DIR" --host 127.0.0.1 --port 6006
+    fi
+    ready=no
+    for _ in $(seq 1 12); do
+      if curl --silent --fail --max-time 3 --output /dev/null http://127.0.0.1:6006/; then ready=yes; break; fi
+      tmux has-session -t =tensorboard
+      sleep 5
+    done
+    test "$ready" = yes
   fi
-  ready=no
-  for _ in $(seq 1 12); do
-    if curl --silent --fail --max-time 3 --output /dev/null http://127.0.0.1:6006/; then ready=yes; break; fi
-    tmux has-session -t =tensorboard
-    sleep 5
-  done
-  test "$ready" = yes
   if tmux has-session -t =train 2>/dev/null; then
     touch "$CONTROL/state/runner-requested"
     runner_launch_intent=yes

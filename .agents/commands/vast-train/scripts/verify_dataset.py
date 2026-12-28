@@ -10,6 +10,7 @@ import sys
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from nano_pi0.benchmarking import evaluation
 from nano_pi0.training import config as config_module
 from nano_pi0.training.data import build_dataset
 
@@ -42,7 +43,10 @@ def verify_transfer(*, config_path: Path, manifest_path: Path, dataset_root: Pat
     ):
         raise ValueError("Dataset manifest must contain a root string and files mapping")
 
-    config = config_module.load_config(path=config_path)
+    if evaluation.is_evaluation_config(path=config_path):
+        config = evaluation.load_evaluation_config(path=config_path)
+    else:
+        config = config_module.load_config(path=config_path)
     settings = config["dataset"]
     configured_root = Path(settings["root"])
     if Path(manifest["root"]) != configured_root:

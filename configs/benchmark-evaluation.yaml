@@ -1,0 +1,53 @@
+kind: evaluation
+run_id: 2026-12-27_20-54-16-960797
+
+checkpoints:
+  - name: best
+    filename: best.pt
+    step: 9200
+    sha256: e27c6c38466f7de8fa85feaa0f070c19754e10d1f7eadd188b8273ff7fbd938f
+  - name: best_validation
+    filename: best_validation.pt
+    step: 9800
+    sha256: 09b35b04a8a1ea62a6e7dcff9ef077dfab6a207961639a8911e485b425a0ab7d
+  - name: latest
+    filename: latest.pt
+    step: 10000
+    sha256: b1ebea4b50d482df2244e835ce78bc7cd5bb1ccfb9ad0a85049ae4f4f0ca88c2
+
+base_seeds: [43, 44, 45]
+block_order_seed: 0
+output_dir: outputs/paired-study
+
+tolerances:
+  mean_bias_pp: 5.0
+  checkpoint_bias_pp: 10.0
+  selection_regret_pp: 5.0
+  rank_tau_b: 0.8
+  min_checkpoints_for_tau: 4
+  confidence: 0.95
+  bootstrap_replicates: 2000
+  bootstrap_seed: 0
+
+dataset:
+  root: datasets/libero_spatial
+  tasks:
+    - pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate
+
+model:
+  action_chunk_size: 50
+  action_expert:
+    d_model: 128
+    nhead: 4
+    num_layers: 10
+
+vlm:
+  revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
+
+rollout:
+  trials_per_task: 10
+  max_env_steps: 300
+  execute_action_steps: 10

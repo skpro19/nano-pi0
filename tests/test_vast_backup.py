@@ -38,6 +38,8 @@ class BackupTest(unittest.TestCase):
         self.followup = self.root / 'configs/benchmark-followup.yaml'
         self.followup.write_bytes(b'# followup\n' + self.config.read_bytes())
         self.enterContext(mock.patch.object(backup, 'FOLLOWUP_CONFIG', self.followup))
+        self.evaluation = self.root / 'configs/benchmark-evaluation.yaml'
+        self.evaluation.write_bytes(b'# evaluation\n' + self.config.read_bytes())
         self.latest = self.root / 'checkpoints/run/latest.pt'
         self.latest.parent.mkdir(parents=True)
         self.events = self.root / 'runs/run/events.tfevents'
@@ -71,7 +73,8 @@ while [ ! -f "$ROOT/.vast-train/state/run-status" ]; do sleep 0.01; done
 printf '%s\\n' "$@" > "$ROOT/args"
 ''')
         for entrypoint, source in [('train', self.config), ('benchmark_rollouts', self.benchmark),
-                                   ('benchmark_followup', self.followup)]:
+                                   ('benchmark_followup', self.followup),
+                                   ('benchmark_evaluation', self.evaluation)]:
             self.config.write_bytes(source.read_bytes())
             result = subprocess.run(['bash', '-c', runner], capture_output=True, text=True,
                                     env={**os.environ, 'TRAIN_CONFIG': str(self.config)}, timeout=5)

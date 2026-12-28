@@ -129,7 +129,7 @@ def _predict(*, policy, batch):
     return actions[:, :_PREFIX].detach().cpu().numpy()
 
 
-def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_first=False):
+def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_first=False, batch_log=None):
     """Refill finished slots between synchronous rounds and return records in job order."""
     if width not in (1, 2, 4, 8, 16) or batch_size not in (1, width):
         raise ValueError("Expected width 1, 2, 4, 8 or 16 and batch_size 1 or width")
@@ -173,7 +173,15 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_firs
             slots = list(active)
             prefixes = []
             for start in range(0, len(slots), batch_size):
-                batch = [ready[slot] for slot in slots[start:start + batch_size]]
+                group = slots[start:start + batch_size]
+                batch = [ready[slot] for slot in group]
+                if batch_log is not None:
+                    # Record actual slot membership because finished slots refill between calls.
+                    batch_log.append({
+                        "call": len(batch_log),
+                        "batch_size": len(batch),
+                        "job_indices": [active[slot][0] for slot in group],
+                    })
                 prefixes.extend(_predict(policy=policy, batch=batch))
             for connection, prefix in zip(slots, prefixes, strict=True):
                 if capture_first:

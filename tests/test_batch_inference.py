@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from nano_pi0.benchmarking.inference import predict_batch
+from nano_pi0.batch_inference import predict_batch
 from nano_pi0.constants import ACTION_DIM, ROBOT_STATE_DIM
 from nano_pi0.inference import predict_action_chunk
 from nano_pi0.normalizer import Normalizer

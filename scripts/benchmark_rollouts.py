@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 import torch
 
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from scripts import train
 from nano_pi0.benchmarking.baseline import Baseline
 from nano_pi0.benchmarking.resources import sample_resources
+from nano_pi0.training.rollout import evaluate_rollouts_sequential
 
 CONFIG = ROOT / "configs/benchmark-rollouts.yaml"
 
@@ -34,7 +36,8 @@ def main():
     settings = config["rollout"]
     profile = Baseline(synchronize=torch.cuda.synchronize, interval=settings["every_n_steps"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    with sample_resources() as samples, profile.instrument(train):
+    # The baseline instruments in-process episode hooks, so evaluate sequentially.
+    with sample_resources() as samples, patch.object(train, "evaluate_rollouts", evaluate_rollouts_sequential), profile.instrument(train):
         train.train(config_path=args.config)
     summary = profile.summary(
         steps=config["num_steps"],

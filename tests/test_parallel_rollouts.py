@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from nano_pi0.benchmarking import inference, parallel
+from nano_pi0 import batch_inference, rollout_parallel
 
 
 _SETTINGS = {"execute_action_steps": 10, "max_env_steps": 300}
@@ -58,10 +58,10 @@ def _episode(*, demo_file, episode_name):
     yield env, episode_name, env.observation()
 
 
-def _fake_worker(connection):
+def _fake_worker(connection, settings):
     """Install the fake inside the spawned interpreter, leaving the real IPC loop intact."""
-    with patch.object(parallel, "open_episode", _episode):
-        parallel._worker(connection)
+    with patch.object(rollout_parallel, "open_episode", _episode):
+        rollout_parallel._worker(connection, settings)
 
 
 class ParallelRolloutsTest(unittest.TestCase):
@@ -84,8 +84,8 @@ class ParallelRolloutsTest(unittest.TestCase):
                 actions[:, 10:] = -1
                 return actions.unsqueeze(-1)
 
-            with patch.object(parallel, "_worker", _fake_worker), patch.object(inference, "predict_batch", predict):
-                results = parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=jobs,
+            with patch.object(rollout_parallel, "_worker", _fake_worker), patch.object(batch_inference, "predict_batch", predict):
+                results = rollout_parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=jobs,
                                                      settings=_SETTINGS, width=4, batch_size=batch_size)
             self.assertEqual(max(batches), batch_size)
             self.assertEqual(sum(batches), 64)
@@ -108,34 +108,56 @@ class ParallelRolloutsTest(unittest.TestCase):
                             replies.extend([("inputs", width), ("done", (True, 1, "success"))])
                         slot.recv.side_effect = replies
 
-                    def predict(*, policy, batch):
-                        return np.array([np.full((10, 2), i, dtype=np.float32) for i, _ in batch])
+                    def predict(*, policy, batch, action_steps):
+                        return np.array([np.full((action_steps, 2), i, dtype=np.float32) for i, _ in batch])
 
                     with (
-                        patch.object(parallel, "_workers", return_value=nullcontext(slots)) as workers,
-                        patch.object(parallel, "_predict", side_effect=predict) as predictions,
+                        patch.object(rollout_parallel, "_workers", return_value=nullcontext(slots)) as workers,
+                        patch.object(rollout_parallel, "_predict", side_effect=predict) as predictions,
                     ):
-                        results = parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=jobs,
-                                                             settings=_SETTINGS, width=width,
+                        results = rollout_parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=jobs,
+                                                                      settings=_SETTINGS, width=width,
                                                              batch_size=batch_size, capture_first=True)
-                    workers.assert_called_once_with(width)
+                    workers.assert_called_once_with(width, _SETTINGS)
                     sizes = [len(call.kwargs["batch"]) for call in predictions.call_args_list]
                     self.assertEqual(sizes, [batch_size] * (2 * width // batch_size) + [1])
                     for i, record in enumerate(json.loads(json.dumps(results))):
                         self.assertEqual(record["first_actions"], [[float(i), float(i)]] * 10)
                         self.assertNotIn("first_actions", jobs[i])
 
+    def test_worker_honors_configured_step_limits(self):
+        """Stop mid-prefix at max_env_steps instead of executing extra actions."""
+        env = _Environment(0)
+        settings = {"execute_action_steps": 3, "max_env_steps": 5}
+
+        class Connection:
+            def send(self, message):
+                pass
+
+            def recv(self):
+                return np.array([[env.steps + k] for k in range(3)], dtype=np.float32)
+
+        @contextmanager
+        def episode(*, demo_file, episode_name):
+            yield env, episode_name, env.observation()
+
+        with patch.object(rollout_parallel, "open_episode", episode):
+            result = rollout_parallel._run_trial(
+                connection=Connection(), job=_job(0), settings=settings)
+        self.assertEqual(env.steps, 5)
+        self.assertEqual(result, (False, 5, "step_limit"))
+
     def test_invalid_pool_sizes(self):
-        for width, batch_size in [(0, 1), (3, 3), (32, 1), (1, 2), (4, 2), (16, 4)]:
+        for width, batch_size in [(0, 1), (1, 2), (4, 0), (4, 5), (2.5, 1)]:
             with self.assertRaisesRegex(ValueError, "width"):
-                parallel.evaluate_parallel(policy={}, jobs=[], settings=_SETTINGS,
-                                           width=width, batch_size=batch_size)
+                rollout_parallel.evaluate_parallel(policy={}, jobs=[], settings=_SETTINGS,
+                                               width=width, batch_size=batch_size)
 
     def test_worker_error_and_timeout_reap_children(self):
         before = set(mp.active_children())
         for timeout, error, message in [(60, RuntimeError, "bad demo"), (0, TimeoutError, "timed out")]:
-            with patch.object(parallel, "_worker", _fake_worker), patch.object(parallel, "_TIMEOUT_SECONDS", timeout):
+            with patch.object(rollout_parallel, "_worker", _fake_worker), patch.object(rollout_parallel, "_TIMEOUT_SECONDS", timeout):
                 with self.assertRaisesRegex(error, message):
-                    parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=[_job(-1)],
-                                               settings=_SETTINGS, width=4, batch_size=1)
+                    rollout_parallel.evaluate_parallel(policy={"device": "cpu"}, jobs=[_job(-1)],
+                                                   settings=_SETTINGS, width=4, batch_size=1)
             self.assertFalse(set(mp.active_children()) - before)

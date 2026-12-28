@@ -32,7 +32,16 @@ def main():
         path = Path(directory) / 'best.pt'
         backup._aws('s3', 'cp', f's3://nano-pi0/checkpoints/{run}/best.pt', str(path), '--only-show-errors')
         state = read_checkpoint(path)
-        if state['run_id'] != run or any(state['config'][k] != config[k] for k in ('dataset', 'model', 'vlm', 'rollout')):
+        # Older checkpoints predate execution-only width/batch_size settings.
+        rollout_keys = tuple(key for key in config['rollout'] if key not in ('width', 'batch_size'))
+        if (
+            state['run_id'] != run
+            or any(state['config'][k] != config[k] for k in ('dataset', 'model', 'vlm'))
+            or any(
+                state['config']['rollout'].get(key) != config['rollout'][key]
+                for key in rollout_keys
+            )
+        ):
             raise ValueError('Unmatched workload')
         if not state['success_rate']:
             raise ValueError('No successful trials in candidate')

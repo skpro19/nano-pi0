@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from nano_pi0 import rollout
-from nano_pi0.benchmarking import parallel, resources, workload
+from nano_pi0 import rollout, rollout_parallel
+from nano_pi0.benchmarking import resources, workload
 from scripts import compare_rollouts
 
 SEQUENTIAL_WIDTH = 1
@@ -53,7 +53,7 @@ def evaluate_parallel(
     }
     if batch_log is not None:
         kwargs["batch_log"] = batch_log
-    return parallel.evaluate_parallel(**kwargs)
+    return rollout_parallel.evaluate_parallel(**kwargs)
 
 
 def sample_resources():

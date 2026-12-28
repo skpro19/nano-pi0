@@ -132,11 +132,11 @@ class SustainedTest(unittest.TestCase):
             patch.object(sustained, "read_checkpoint", return_value={"global_step": 200}),
             patch.object(sustained, "load_workload", return_value=({"rollout": settings}, {"device": "cpu"}, jobs)),
             patch.object(sustained.torch.cuda, "synchronize"),
-            patch.object(sustained.parallel, "_predict", return_value=[None] * 4),
-            patch.object(sustained.parallel, "_workers", return_value=nullcontext(slots)) as workers,
+            patch.object(sustained.rollout_parallel, "_predict", return_value=[None] * 4),
+            patch.object(sustained.rollout_parallel, "_workers", return_value=nullcontext(slots)) as workers,
         ):
             row = sustained._evaluate(step=200, path="fake", width=4)
-            workers.assert_called_once_with(4)
+            workers.assert_called_once_with(4, settings)
             self.assertEqual(row["successes"], 40)
             self.assertTrue(all(trial["trial_s"] >= 0 for trial in row["trials"]))
             self.assertAlmostEqual(row["load_s"] + row["rollout_s"], row["evaluation_s"])

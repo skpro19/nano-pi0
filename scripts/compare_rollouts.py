@@ -76,7 +76,7 @@ def timing(*, training, begin, end, concurrent):
 def measure(*, case, config, policy, jobs):
     """Synchronize model readiness before the timed training/evaluation pair."""
     import torch
-    from nano_pi0.benchmarking.parallel import evaluate_parallel
+    from nano_pi0.rollout_parallel import evaluate_parallel
     from nano_pi0.benchmarking.resources import sample_resources
 
     width, batch, concurrent = CASES[case]

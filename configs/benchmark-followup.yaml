@@ -34,6 +34,8 @@ validation:
 rollout:
   enabled: false  # The benchmark explicitly schedules all evaluation work.
   every_n_steps: 200
+  width: 16
+  batch_size: 16
   trials_per_task: 10  # Cycle each task's held-out states with distinct noise seeds.
   max_env_steps: 300
   execute_action_steps: 10

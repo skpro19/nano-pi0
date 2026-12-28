@@ -612,15 +612,15 @@ class BatchLogTests(unittest.TestCase):
         slots[0].recv.side_effect = [("inputs", 0), ("done", (True, 1, "success"))]
         slots[1].recv.side_effect = [("inputs", 1), ("done", (False, 300, "step_limit"))]
 
-        def predict(*, policy, batch):
-            return np.array([np.full((10, 2), payload, dtype=np.float32) for payload, _ in batch])
+        def predict(*, policy, batch, action_steps):
+            return np.array([np.full((action_steps, 2), payload, dtype=np.float32) for payload, _ in batch])
 
         batch_log = []
         with (
-            patch.object(scaling.parallel, "_workers", return_value=nullcontext(slots)),
-            patch.object(scaling.parallel, "_predict", side_effect=predict),
+            patch.object(scaling.rollout_parallel, "_workers", return_value=nullcontext(slots)),
+            patch.object(scaling.rollout_parallel, "_predict", side_effect=predict),
         ):
-            results = scaling.parallel.evaluate_parallel(
+            results = scaling.rollout_parallel.evaluate_parallel(
                 policy={"device": "cpu"},
                 jobs=jobs,
                 settings={"execute_action_steps": 10, "max_env_steps": 300},

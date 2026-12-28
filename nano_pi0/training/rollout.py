@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from nano_pi0.normalizer import Normalizer
+from nano_pi0.rollout_parallel import evaluate_parallel
 
 
 @contextmanager
@@ -48,62 +49,101 @@ def _held_out_episodes(*, dataset, indices):
     return {task: by_task[task] for task in dataset.task_files}
 
 
-def evaluate_rollouts(*, model, normalizer, device, subset, settings):
-    """Run the configured trials per task and return one record per trial."""
+def _rollout_jobs(*, subset, settings):
+    """Build one seeded rollout job per configured trial in task order."""
     episodes_by_task = _held_out_episodes(dataset=subset.dataset, indices=subset.indices)
+    jobs = []
+    for task, episodes in episodes_by_task.items():
+        demo_file = subset.dataset.task_files[task]
+        for trial_index in range(settings["trials_per_task"]):
+            # Cycle distinct starting states before repeating any of them.
+            episode = episodes[trial_index % len(episodes)]
+            repeat = trial_index // len(episodes)
+            env_seed = _trial_seed(
+                base_seed=settings["seed"],
+                task=task,
+                episode=episode,
+                repeat=0,
+                stream="env",
+            )
+            policy_seed = _trial_seed(
+                base_seed=settings["seed"],
+                task=task,
+                episode=episode,
+                repeat=repeat,
+                stream="policy",
+            )
+            jobs.append({
+                "task": task,
+                "demo_file": demo_file,
+                "episode": episode,
+                "repeat": repeat,
+                "env_seed": env_seed,
+                "policy_seed": policy_seed,
+            })
+    return jobs
+
+
+def _policy(*, model, normalizer, device):
+    """Build the isolated evaluation policy shared by sequential and parallel paths."""
+    return {
+        "model": model,
+        "normalizer": Normalizer.from_state_dict(normalizer.state_dict()).to(device),
+        "device": device,
+    }
+
+
+def _strip_job_fields(*, trials):
+    """Keep the public trial schema independent of the simulator job payload."""
+    return [
+        {key: value for key, value in trial.items() if key != "demo_file"}
+        for trial in trials
+    ]
+
+
+def evaluate_rollouts(*, model, normalizer, device, subset, settings):
+    """Run the configured trials in parallel simulator workers with batched inference."""
+    jobs = _rollout_jobs(subset=subset, settings=settings)
+    with _evaluation_mode(model):
+        trials = evaluate_parallel(
+            policy=_policy(model=model, normalizer=normalizer, device=device),
+            jobs=jobs,
+            settings=settings,
+            width=settings["width"],
+            batch_size=settings["batch_size"],
+        )
+    return _strip_job_fields(trials=trials)
+
+
+def evaluate_rollouts_sequential(*, model, normalizer, device, subset, settings):
+    """Run the same jobs in-process for the instrumented baseline benchmark."""
+    jobs = _rollout_jobs(subset=subset, settings=settings)
     trials = []
     with _evaluation_mode(model):
         from nano_pi0.rollout import open_episode, run_episode
 
-        policy = {
-            "model": model,
-            "normalizer": Normalizer.from_state_dict(normalizer.state_dict()).to(device),
-            "device": device,
-        }
-        for task, episodes in episodes_by_task.items():
-            demo_file = subset.dataset.task_files[task]
-            for trial_index in range(settings["trials_per_task"]):
-                # Cycle distinct starting states before repeating any of them.
-                episode = episodes[trial_index % len(episodes)]
-                repeat = trial_index // len(episodes)
-                env_seed = _trial_seed(
-                    base_seed=settings["seed"],
-                    task=task,
-                    episode=episode,
-                    repeat=0,
-                    stream="env",
+        policy = _policy(model=model, normalizer=normalizer, device=device)
+        for job in jobs:
+            # Seed simulator restoration, then vary only policy noise on repeats.
+            random.seed(job["env_seed"])
+            np.random.seed(job["env_seed"])
+            with open_episode(demo_file=job["demo_file"], episode_name=job["episode"]) as (env, instruction, obs):
+                torch.manual_seed(job["policy_seed"])
+                success, steps, exit_reason = run_episode(
+                    env=env,
+                    instruction=instruction,
+                    obs=obs,
+                    policy=policy,
+                    execute_action_steps=settings["execute_action_steps"],
+                    max_env_steps=settings["max_env_steps"],
                 )
-                policy_seed = _trial_seed(
-                    base_seed=settings["seed"],
-                    task=task,
-                    episode=episode,
-                    repeat=repeat,
-                    stream="policy",
-                )
-                # Seed simulator restoration, then vary only policy noise on repeats.
-                random.seed(env_seed)
-                np.random.seed(env_seed)
-                with open_episode(demo_file=demo_file, episode_name=episode) as (env, instruction, obs):
-                    torch.manual_seed(policy_seed)
-                    success, steps, exit_reason = run_episode(
-                        env=env,
-                        instruction=instruction,
-                        obs=obs,
-                        policy=policy,
-                        execute_action_steps=settings["execute_action_steps"],
-                        max_env_steps=settings["max_env_steps"],
-                    )
-                trials.append({
-                    "task": task,
-                    "episode": episode,
-                    "repeat": repeat,
-                    "env_seed": env_seed,
-                    "policy_seed": policy_seed,
-                    "success": bool(success),
-                    "steps": steps,
-                    "exit_reason": exit_reason,
-                })
-    return trials
+            trials.append({
+                **job,
+                "success": bool(success),
+                "steps": steps,
+                "exit_reason": exit_reason,
+            })
+    return _strip_job_fields(trials=trials)
 
 
 def summarize_rollouts(*, trials):

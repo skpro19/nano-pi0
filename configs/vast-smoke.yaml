@@ -32,6 +32,8 @@ validation:
 rollout:
   enabled: false
   every_n_steps: 2
+  width: 4
+  batch_size: 4
   trials_per_task: 1
   max_env_steps: 20
   execute_action_steps: 10

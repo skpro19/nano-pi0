@@ -38,6 +38,8 @@ def make_settings(**overrides):
             "enabled": False,
             "every_n_steps": 2,
             "trials_per_task": 2,
+            "width": 4,
+            "batch_size": 4,
             "execute_action_steps": 1,
             "max_env_steps": 10,
             "seed": 42,
@@ -99,6 +101,8 @@ class ConfigTests(unittest.TestCase):
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "trials_per_task"),
+            ("rollout", "width"),
+            ("rollout", "batch_size"),
             ("checkpoint", "save_dir"),
             ("tensorboard", "log_dir"),
         ):
@@ -247,11 +251,17 @@ class ConfigTests(unittest.TestCase):
         for key, value in [
             ("enabled", 1), ("every_n_steps", 0), ("trials_per_task", 0),
             ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
+            ("width", 0), ("width", -1), ("width", 2.5), ("width", True),
+            ("batch_size", 0), ("batch_size", True),
         ]:
             rollout = {**base_rollout, key: value}
             with self.subTest(section="rollout", key=key, value=value):
                 with self.assertRaisesRegex(ValueError, key):
                     self.load_settings(rollout=rollout)
+
+        rollout = {**base_rollout, "width": 4, "batch_size": 5}
+        with self.assertRaisesRegex(ValueError, "rollout.batch_size"):
+            self.load_settings(rollout=rollout)
 
 
 class LoggingTests(unittest.TestCase):

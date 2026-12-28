@@ -13,38 +13,40 @@ from nano_pi0.rollout import open_episode, prepare_inputs
 
 
 _TIMEOUT_SECONDS = 180
-_PREFIX = 10
-_LIMIT = 300
 
 
-def _run_trial(*, connection, job):
+def _run_trial(*, connection, job, settings):
     """Restore one trial and exchange observations for action prefixes until termination."""
+    action_steps = settings["execute_action_steps"]
+    max_env_steps = settings["max_env_steps"]
     random.seed(job["env_seed"])
     np.random.seed(job["env_seed"])
     with open_episode(demo_file=job["demo_file"], episode_name=job["episode"]) as (env, instruction, obs):
         steps = 0
-        while steps < _LIMIT:
+        while steps < max_env_steps:
             instructions, cameras, states = prepare_inputs(obs=obs, instruction=instruction)
             # Send owned values over the pipe, not shared PyTorch storage handles.
             connection.send(("inputs", (instructions[0], tuple(c.numpy() for c in cameras), states.numpy())))
             actions = connection.recv()
-            if actions.shape != (_PREFIX, env.action_dim):
+            if actions.shape != (action_steps, env.action_dim):
                 raise ValueError(f"Invalid action prefix shape: {actions.shape}")
             for action in actions:
                 obs, _, _, _ = env.step(action)
                 steps += 1
                 if env._check_success():
                     return True, steps, "success"
+                if steps >= max_env_steps:
+                    break
         return False, steps, "step_limit"
 
 
-def _worker(connection):
+def _worker(connection, settings):
     """Own at most one live simulator and reuse this process across trials."""
     with connection:
         torch.set_num_threads(1)
         try:
             while (job := connection.recv()) is not None:
-                result = _run_trial(connection=connection, job=job)
+                result = _run_trial(connection=connection, job=job, settings=settings)
                 connection.send(("done", result))
         except EOFError:
             return
@@ -60,7 +62,7 @@ def _join_workers(*, processes, timeout):
 
 
 @contextmanager
-def _workers(count):
+def _workers(count, settings):
     """Spawn without inheriting CUDA state and reap all children even on a failed round."""
     context = mp.get_context("spawn")
     processes = []
@@ -70,7 +72,7 @@ def _workers(count):
             parent, child = context.Pipe()
             connections.append(parent)
             with child:
-                process = context.Process(target=_worker, args=(child,))
+                process = context.Process(target=_worker, args=(child, settings))
                 process.start()
                 processes.append(process)
         yield connections
@@ -109,9 +111,9 @@ def _receive(*, connection, job):
     return kind, payload
 
 
-def _predict(*, policy, batch):
+def _predict(*, policy, batch, action_steps):
     """Combine singleton observations without combining the trials' random streams."""
-    from nano_pi0.benchmarking.inference import predict_batch
+    from nano_pi0.batch_inference import predict_batch
 
     inputs, generators = zip(*batch, strict=True)
     instructions, cameras, states = zip(*inputs, strict=True)
@@ -122,19 +124,26 @@ def _predict(*, policy, batch):
         cam_obs=tuple(torch.from_numpy(np.concatenate(view)) for view in zip(*cameras, strict=True)),
         generators=list(generators),
     )
-    if actions.ndim != 3 or actions.shape[0] != len(batch) or actions.shape[1] < _PREFIX:
+    if actions.ndim != 3 or actions.shape[0] != len(batch) or actions.shape[1] < action_steps:
         raise ValueError(f"Invalid predicted action shape: {actions.shape}")
     if not torch.isfinite(actions).all():
         raise ValueError("Predicted actions are not valid")
-    return actions[:, :_PREFIX].detach().cpu().numpy()
+    return actions[:, :action_steps].detach().cpu().numpy()
 
 
 def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_first=False, batch_log=None):
     """Refill finished slots between synchronous rounds and return records in job order."""
-    if width not in (1, 2, 4, 8, 16) or batch_size not in (1, width):
-        raise ValueError("Expected width 1, 2, 4, 8 or 16 and batch_size 1 or width")
-    if settings["execute_action_steps"] != _PREFIX or settings["max_env_steps"] != _LIMIT:
-        raise ValueError("Expected 10-action prefixes and a 300-step limit")
+    if (
+        type(width) is not int
+        or width < 1
+        or type(batch_size) is not int
+        or not 1 <= batch_size <= width
+    ):
+        raise ValueError("Expected a positive integer width and a batch_size between 1 and width")
+    for key in ("execute_action_steps", "max_env_steps"):
+        if type(settings[key]) is not int or settings[key] < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    action_steps = settings["execute_action_steps"]
     jobs = list(jobs)
     results = [dict(job) for job in jobs]
     pending = iter(enumerate(jobs))
@@ -149,7 +158,7 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_firs
             active[connection] = index, generator
             connection.send(job)
 
-    with _workers(min(width, len(jobs))) as connections:
+    with _workers(min(width, len(jobs)), settings) as connections:
         for connection in connections:
             assign(connection)
         while active:
@@ -182,7 +191,7 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_firs
                         "batch_size": len(batch),
                         "job_indices": [active[slot][0] for slot in group],
                     })
-                prefixes.extend(_predict(policy=policy, batch=batch))
+                prefixes.extend(_predict(policy=policy, batch=batch, action_steps=action_steps))
             for connection, prefix in zip(slots, prefixes, strict=True):
                 if capture_first:
                     # Index by trial, not slot: a worker can serve several jobs.

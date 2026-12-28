@@ -31,7 +31,16 @@ DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
-ROLLOUT_KEYS = ("enabled", "every_n_steps", "trials_per_task", "max_env_steps", "execute_action_steps", "seed")
+ROLLOUT_KEYS = (
+    "enabled",
+    "every_n_steps",
+    "trials_per_task",
+    "width",
+    "batch_size",
+    "max_env_steps",
+    "execute_action_steps",
+    "seed",
+)
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir", "log_every_n_steps")
 
@@ -163,9 +172,18 @@ def validate_config(config):
         raise ValueError("rollout.enabled must be a boolean")
     if rollout["enabled"] and not validation["enabled"]:
         raise ValueError("rollout requires validation.enabled for held-out episodes")
-    for key in ("every_n_steps", "trials_per_task", "max_env_steps", "execute_action_steps"):
+    for key in (
+        "every_n_steps",
+        "trials_per_task",
+        "width",
+        "batch_size",
+        "max_env_steps",
+        "execute_action_steps",
+    ):
         if type(rollout[key]) is not int or rollout[key] < 1:
             raise ValueError(f"rollout.{key} must be a positive integer")
+    if rollout["batch_size"] > rollout["width"]:
+        raise ValueError("rollout.batch_size must not exceed rollout.width")
     if rollout["execute_action_steps"] > chunk_size:
         raise ValueError("rollout.execute_action_steps exceeds model.action_chunk_size")
     if type(rollout["seed"]) is not int:

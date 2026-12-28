@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import torch
 
-from nano_pi0.benchmarking import parallel
+from nano_pi0 import rollout_parallel
 from nano_pi0.benchmarking.resources import sample_resources
 from nano_pi0.benchmarking.workload import load_workload, TRAIN_STEPS
 from nano_pi0.training.checkpoint import read_checkpoint
@@ -60,15 +60,15 @@ def _evaluate(*, step, path, width):
     if len(jobs) != 40 or len({_identity(job) for job in jobs}) != 40:
         raise RuntimeError("Expected 40 distinct seeded rollout jobs")
     timings = {}
-    workers = parallel._workers
+    workers = rollout_parallel._workers
 
     @contextmanager
-    def timed_workers(count):
-        with workers(count) as connections:
+    def timed_workers(count, settings):
+        with workers(count, settings) as connections:
             yield [_TimedSlot(connection, timings) for connection in connections]
 
-    with patch.object(parallel, "_workers", timed_workers):
-        trials = parallel.evaluate_parallel(policy=policy, jobs=jobs, settings=config["rollout"],
+    with patch.object(rollout_parallel, "_workers", timed_workers):
+        trials = rollout_parallel.evaluate_parallel(policy=policy, jobs=jobs, settings=config["rollout"],
                                             width=width, batch_size=width)
     finished = perf_counter()
     for job, trial in zip(jobs, trials, strict=True):

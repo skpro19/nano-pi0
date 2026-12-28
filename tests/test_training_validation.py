@@ -281,7 +281,7 @@ class BuildDataTests(unittest.TestCase):
 
         self.assertEqual(val_loader.dataset.dataset.task_files["pick"].name, "pick_demo.hdf5")
         self.assertIsNot(train_loader.generator, val_loader.generator)
-        train_generator_state = train_loader.sampler.generator.get_state()
+        train_generator_state = train_loader.generator.get_state()
         before = torch.get_rng_state()
         for _ in range(2):
             indices = torch.cat(list(val_loader)).tolist()
@@ -289,7 +289,7 @@ class BuildDataTests(unittest.TestCase):
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
         self.assertTrue(torch.equal(
             train_generator_state,
-            train_loader.sampler.generator.get_state(),
+            train_loader.generator.get_state(),
         ))
 
     def test_training_shuffle_is_seeded_and_repeatable(self):
@@ -310,7 +310,7 @@ class BuildDataTests(unittest.TestCase):
             train_a, _, _ = build_data(config)
             train_b, _, _ = build_data({**config, "num_workers": 1, "persistent_workers": True})
 
-        self.assertIsNot(train_a.sampler.generator, train_a.generator)
+        self.assertEqual(train_a.sampler.epoch, 0)
         for _ in range(3):
             order_a = torch.cat(list(train_a)).tolist()
             order_b = torch.cat(list(train_b)).tolist()

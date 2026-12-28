@@ -16,6 +16,11 @@ class EpochMSE:
         self.total.add_(loss.detach(), alpha=elements)
         self.count += elements
 
+    def reset(self):
+        """Begin the next interval without replacing the checkpointed accumulator."""
+        self.total.zero_()
+        self.count = 0
+
     def mean(self):
         """Read the result once per epoch, not once per batch."""
         if not self.count:

@@ -582,6 +582,7 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
                    RUNNER_EXITS="yes" if runner_exits else "no",
                    TB_ENABLED="yes" if tensorboard else "no",
                    WANDB_ENABLED="no" if tensorboard else "yes",
+                   RESUME_ENABLED="no",
                    TMUX_STATE=str(tmux_state))
         result = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True)
         return result.returncode, project / ".vast-train/state/failed"

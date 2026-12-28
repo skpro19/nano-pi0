@@ -37,13 +37,15 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 9,
+        "format_version": 10,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
         "success_rate": 0.475,
         "best_val_loss": 0.47,
         "best_success_rate": 0.475,
+        "best_success_step": step,
+        "rollout_pending": False,
         "config": {
             "dataset": config["dataset"],
             "model": config["model"],
@@ -74,12 +76,20 @@ def _state(*, config, step=9200, shift=0.0):
             "decoder.weight": torch.arange(4, dtype=torch.float32).reshape(2, 2) + shift,
             "decoder.bias": torch.ones(2) + shift,
         },
+        "optimizer": {"state": {}, "param_groups": [{"lr": 0.001}]},
         "normalizer": {
             "actions_mean": torch.zeros(7),
             "actions_std": torch.ones(7),
             "robot_states_mean": torch.zeros(8),
             "robot_states_std": torch.ones(8),
             "eps": 1e-8,
+        },
+        "train_metric": {"total": torch.zeros((), dtype=torch.float64), "count": 0},
+        "rng_state": {
+            "python": (3, (0,) * 625, None),
+            "numpy": ("MT19937", torch.zeros(624, dtype=torch.uint32), 0, 0, 0.0),
+            "cpu": torch.zeros(16, dtype=torch.uint8),
+            "cuda": [],
         },
     }
 
@@ -723,6 +733,7 @@ class EvaluationStartServicesTests(unittest.TestCase):
                 TMUX_STATE=str(tmux_state),
                 TB_ENABLED="no",
                 WANDB_ENABLED="no",
+                RESUME_ENABLED="no",
             )
             result = __import__("subprocess").run(
                 ["bash", str(script_path)],

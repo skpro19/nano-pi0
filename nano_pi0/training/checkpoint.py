@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 9 stores a shared logging cadence and explicit TensorBoard and W&B settings.
-FORMAT_VERSION = 9
+# Version 10 adds resumable optimizer, RNG, metric and pending-rollout state.
+FORMAT_VERSION = 10
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",
@@ -82,32 +82,74 @@ def _model_identity(model):
 
 
 class CheckpointRun:
-    """Coordinate one fresh experiment's progress, split, scores and files."""
+    """Coordinate one run's progress, split, scores, optimizer and checkpoint files."""
 
     def __init__(
         self,
         *,
         config,
         model,
+        optimizer,
         normalizer,
         train_loader,
-        val_loader):
-        """Record the initial state of a fresh run before the first step."""
+        val_loader,
+        train_metric,
+        resume_state=None):
+        """Start a fresh run or restore a validated checkpoint before iteration."""
         self.config = config
         self.settings = config["checkpoint"]
         self.model = model
+        self.optimizer = optimizer
         self.normalizer = normalizer
+        self.train_metric = train_metric
         self.run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
         self.global_step = 0
         self.best_val_loss = math.inf
         self.best_success_rate = None
-        if not self.settings["enabled"]:
+        self.best_success_step = None
+        self.rollout_pending = False
+        if not self.settings["enabled"] and resume_state is None:
             return
 
         self.split = episode_split(train_loader=train_loader, val_loader=val_loader)
         self.identity = _model_identity(model)
+        if resume_state is not None:
+            self._restore(resume_state)
 
-    def save_step(self, *, step, train_loss, val_loss, success_rate):
+    def _restore(self, state):
+        """Restore validated weights, optimizer, normalizer, scores and progress."""
+        if state["episode_split"] != self.split:
+            raise ValueError("Incompatible dataset or episode split")
+        if state["model_identity"] != self.identity:
+            raise ValueError("Incompatible VLM revision or action expert architecture")
+        self.model.action_expert.load_state_dict(state["action_expert"], strict=True)
+        self.optimizer.load_state_dict(state["optimizer"])
+        # Update the existing normalizer so callers holding the original reference see it.
+        for key in NORMALIZER_KEYS:
+            setattr(self.normalizer, key, state["normalizer"][key])
+        self.run_id = state["run_id"]
+        self.global_step = state["global_step"]
+        self.best_val_loss = state["best_val_loss"]
+        self.best_success_rate = state["best_success_rate"]
+        self.best_success_step = state["best_success_step"]
+        self.rollout_pending = state["rollout_pending"]
+        saved_metric = state["train_metric"]
+        total = saved_metric["total"].reshape(()).to(
+            device=self.train_metric.total.device,
+            dtype=self.train_metric.total.dtype,
+        )
+        self.train_metric.total.copy_(total)
+        self.train_metric.count = saved_metric["count"]
+
+    def save_step(
+        self,
+        *,
+        step,
+        train_loss,
+        val_loss,
+        success_rate,
+        pending_metrics,
+        rollout_pending=False):
         """Track every finite improvement independently from periodic saves."""
         if not self.settings["enabled"]:
             return
@@ -121,10 +163,14 @@ class CheckpointRun:
         )
         if rollout_improved:
             self.best_success_rate = success_rate
+            self.best_success_step = step
+        self.rollout_pending = bool(rollout_pending)
         save_best = (improved or rollout_improved) and self.settings["save_best"]
         save_latest = step % self.settings["save_every_n_steps"] == 0 or step == self.config["num_steps"]
         if not (save_latest or save_best):
             return
+
+        from nano_pi0.training.resume import capture_rng
 
         state = {
             "format_version": FORMAT_VERSION,
@@ -135,11 +181,21 @@ class CheckpointRun:
             "best_val_loss": self.best_val_loss,
             "success_rate": success_rate,
             "best_success_rate": self.best_success_rate,
+            "best_success_step": self.best_success_step,
+            "rollout_pending": bool(rollout_pending),
+            "completed": step == self.config["num_steps"],
+            "pending_metrics": dict(pending_metrics),
             "config": self.config,
             "episode_split": self.split,
             "model_identity": self.identity,
             "action_expert": self.model.action_expert.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
             "normalizer": self.normalizer.state_dict(),
+            "train_metric": {
+                "total": self.train_metric.total.detach().cpu().clone(),
+                "count": int(self.train_metric.count),
+            },
+            "rng_state": capture_rng(),
         }
         directory = PROJECT_ROOT / self.settings["save_dir"] / self.run_id
         if save_best and improved:

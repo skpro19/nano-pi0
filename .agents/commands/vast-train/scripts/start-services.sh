@@ -73,7 +73,7 @@ if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
     # Bind later stop requests to the original pane and its direct runner process.
     pane=$(tmux new-session -d -s train -P -F '#{session_name} #{session_id} #{pane_id} #{pane_pid}' \
       -e TRAIN_CONFIG="$CONTROL/train-config.yaml" -e MUJOCO_GL=egl \
-      -e WANDB_ENABLED="$WANDB_ENABLED" -- bash "$HELPERS/runner.sh")
+      -e WANDB_ENABLED="$WANDB_ENABLED" -e RESUME_ENABLED="$RESUME_ENABLED" -- bash "$HELPERS/runner.sh")
     write_marker "$CONTROL/state/train-pane" "$pane"
     # tmux can return success even if the runner exits before installing its traps.
     for _ in $(seq 1 5); do

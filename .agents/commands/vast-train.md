@@ -1,6 +1,6 @@
 ---
-description: Train Nano Pi 0 on a fresh Vast.ai RTX 4090 with supervised provisioning and S3 backups
-argument-hint: "<config-path> [--plan] [--branch <name>] [--expected-commit <sha>]"
+description: Train or resume Nano Pi 0 on a fresh Vast.ai RTX 4090 with supervised provisioning and S3 backups
+argument-hint: "<config-path> [--resume <run_id>] [--plan] [--branch <name>] [--expected-commit <sha>]"
 ---
 
 Train Nano Pi 0 on one fresh RTX 4090. User arguments: `$ARGUMENTS`.
@@ -13,15 +13,28 @@ Vast/AWS commands. Do not edit Git, substitute revisions, relax gates, add
 Require an explicit YAML config path. If missing, use the `questionnaire` harness
 tool with one question listing the available `configs/*.yaml` files and allowing
 a custom path. Use the selection, never a default. If unavailable, ask in text.
-Accept only the three optional flags in the argument hint; pass each only when
+Accept only the optional flags in the argument hint; pass each only when
 explicitly supplied. Quote all values. The default branch is `main`.
 
 ```bash
 uv run --locked python .agents/commands/vast-train/scripts/workflow.py --config "$CONFIG_PATH"
 ```
 
-`--plan` validates and snapshots without Vast/AWS calls. Otherwise run in the
-foreground with a bounded setup timeout (allow 3 hours for slow data transfers).
+Add `--resume <run_id>` only when the operator explicitly requests resuming an
+existing S3 run. Before any rental, the driver validates the safe run ID,
+downloads `s3://nano-pi0/checkpoints/<run_id>/latest.pt` into a private local
+iteration directory, validates it with the current training config, and refuses
+mismatched run/config or already completed checkpoints unless a rollout is
+pending. It also refuses a run with a concurrent or unresolved live writer,
+verifies any required `best.pt`/`best_validation.pt` objects exist without
+changing them, and uploads the validated checkpoint to
+`/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256 verification before
+launch. The runner auto-detects that file. Resume is not available for
+evaluation or dataloader configs.
+
+`--plan` validates and snapshots without Vast/AWS calls (including resume
+downloads). Otherwise run in the foreground with a bounded setup timeout (allow
+3 hours for slow data transfers).
 Do not suppress stdout/stderr. Report stage and attempt progress when available.
 A named heartbeat is a wait, not a failure. Never launch a second driver to check
 on a slow one.
@@ -73,9 +86,11 @@ On blocked (1), invalid CLI (2), interruption (130), or harness abort, report th
 stage, known rental/cleanup status, and saved iteration directory
 `.vast-train-local/runs/<config-stem>/<iteration-id>/`. Diagnostics include
 `driver.log`, `events.jsonl`, `supervisor.log`, `summary.txt` and
-`combos/0000/attempt-*/`. Do not claim removal without verification. Use
-`/vast-status` for local evidence; `/vast-recover` and `/vast-stop` require
-explicit operator requests and the exact iteration directory.
+`combos/0000/attempt-*/`. For a resume iteration, report the resumed run ID and
+source S3 URI; the manifest and `setup.env` record the resume identity. Do not
+claim removal without verification. Use `/vast-status` for local evidence;
+`/vast-recover` and `/vast-stop` require explicit operator requests and the exact
+iteration directory.
 
 Never print secrets, credentials, `instance.json`, `known_hosts`, setup env
 values, or presigned URLs. Never commit `.vast-train-local/`.

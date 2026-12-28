@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -184,6 +185,53 @@ def verify_vlm(*, journal: Journal, run: dict, revision: str) -> None:
                 description="Download and verify pinned SmolVLM2 snapshot")
 
 
+REMOTE_RESUME_CHECKPOINT = "/workspace/nano-pi0/.vast-train/resume.pt"
+
+
+def upload_resume_checkpoint(
+    *,
+    journal: Journal,
+    run: dict,
+    resume: dict,
+    directory: Path,
+    log_path: Path) -> None:
+    """Upload the validated private latest.pt outside outputs and verify its SHA-256."""
+    run_id = resume.get("run_id")
+    relative = resume.get("checkpoint")
+    expected = resume.get("sha256")
+    if (not isinstance(run_id, str) or not run_id or not isinstance(relative, str)
+            or not relative or not isinstance(expected, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+        raise Blocked("Resume checkpoint metadata is incomplete or invalid")
+    base = Path(directory).resolve()
+    candidate = Path(directory) / relative
+    if candidate.is_symlink():
+        raise Blocked("Resume checkpoint path must not be a symlink")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as error:
+        raise Blocked("Local resume checkpoint is missing") from error
+    if base not in resolved.parents or not resolved.is_file():
+        raise Blocked("Local resume checkpoint is outside the private iteration directory")
+    if digest(resolved) != expected:
+        raise Blocked("Local resume checkpoint checksum does not match manifest")
+    journal.run(
+        args=scp_args(run=run, source=resolved, destination=REMOTE_RESUME_CHECKPOINT),
+        timeout=900,
+        log_path=log_path,
+        description="Upload validated resume checkpoint outside outputs",
+    )
+    uploaded = journal.run(
+        args=ssh_args(run=run, command=f"sha256sum {REMOTE_RESUME_CHECKPOINT}"),
+        timeout=60,
+        log_path=log_path,
+        description="Verify uploaded resume checkpoint SHA-256",
+    )
+    uploaded_sha256 = uploaded.stdout.split()[0] if uploaded.stdout.split() else ""
+    if uploaded_sha256 != expected:
+        raise Blocked("Uploaded resume checkpoint checksum does not match manifest")
+
+
 def allocate_lease(*, journal: Journal, run: dict) -> dict:
     """Reuse an existing instance lease or allocate local forwarding ports."""
     owner = f"nano-pi0-{run['instance_id']}"
@@ -219,7 +267,8 @@ def setup(
     config_sha256: str,
     commit: str,
     save: Callable[[], None],
-    branch: str) -> None:
+    branch: str,
+    resume: dict | None = None) -> None:
     """Complete and verify remote prerequisites before allowing launch."""
     if digest(config_path) != config_sha256:
         raise Blocked("Training config snapshot digest does not match manifest")
@@ -257,6 +306,14 @@ def setup(
     uploaded_sha256 = uploaded.stdout.split()[0] if uploaded.stdout.split() else ""
     if uploaded_sha256 != config_sha256:
         raise Blocked("Uploaded training configuration checksum does not match manifest")
+    resume = state.get("resume") if resume is None else resume
+    if resume is not None:
+        if not isinstance(resume, dict):
+            raise Blocked("Resume metadata must be a mapping")
+        upload_resume_checkpoint(
+            journal=journal, run=run, resume=resume, directory=journal.directory,
+            log_path=log_path)
+        state["resume"] = {**resume, "remote_path": REMOTE_RESUME_CHECKPOINT}
     # Dataloader suites always use their per-case dashboard; evaluation has none.
     state["tensorboard_enabled"] = dataloader_suite or (
         not evaluation_only and config["tensorboard"]["enabled"])
@@ -305,6 +362,15 @@ def setup(
         "REMOTE_STATE": "/workspace/nano-pi0/.vast-train/state",
         "TRAIN_SESSION": "train", **state["lease"],
     }
+    if resume is not None:
+        global_step = resume.get("global_step")
+        values.update({
+            "RESUME_RUN_ID": resume.get("run_id", ""),
+            "RESUME_S3_URI": resume.get("s3_uri", ""),
+            "RESUME_SHA256": resume.get("sha256", ""),
+            "RESUME_GLOBAL_STEP": "" if global_step is None else str(global_step),
+            "RESUME_ROLLOUT_PENDING": "yes" if resume.get("rollout_pending") is True else "no",
+        })
     values["TB_ENABLED"] = "yes" if state["tensorboard_enabled"] else "no"
     values["TB_URL"] = f"http://localhost:{values['TB_PORT']}/" if state["tensorboard_enabled"] else "disabled"
     write_env(path=run_dir / "setup.env", values=values)
@@ -393,7 +459,11 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
         # Pass only dashboard flags, never credentials, through the launch script.
         wandb_enabled = "yes" if state["wandb_enabled"] else "no"
         tb_enabled = "yes" if state["tensorboard_enabled"] else "no"
-        script = f"WANDB_ENABLED={wandb_enabled}\nTB_ENABLED={tb_enabled}\n" + script
+        resume_enabled = "yes" if state.get("resume") else "no"
+        script = (
+            f"WANDB_ENABLED={wandb_enabled}\nTB_ENABLED={tb_enabled}\n"
+            f"RESUME_ENABLED={resume_enabled}\n" + script
+        )
         journal.require_supervisor()
         if watcher.poll() is not None:
             raise Blocked("Watcher exited before launch")

@@ -23,7 +23,7 @@ from policy import MAX_PRICE
 from s3_presign import export_credentials, presign
 from ssh_endpoint import select_endpoint
 from workflow_common import (
-    BUCKET, DATASET_PATH, Blocked, HELPERS, PROFILE, REGION, REPO, Journal,
+    BUCKET, CHECKPOINT_BASE, DATASET_PATH, Blocked, HELPERS, PROFILE, REGION, REPO, Journal,
     git_preflight, instances, load_hf_token, load_wandb_key, lock, now, ssh_args, write_json,
 )
 
@@ -40,6 +40,124 @@ OFFER_MINIMUMS = {
     "pcie_bw": 20, "inet_down": 500, "inet_up": 200,
     "reliability": 0.99, "disk_space": DISK_GB,
 }
+RESUME_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ACTIVE_RUN_STATUSES = {
+    "provisioning", "setup", "ready_to_launch", "awaiting_handoff", "running", "handed_off",
+}
+
+
+def validate_resume_id(run_id: str) -> str:
+    """Accept only a single safe run identifier for an S3 checkpoint prefix."""
+    if (not isinstance(run_id, str) or not RESUME_ID_PATTERN.fullmatch(run_id)
+            or ".." in run_id):
+        raise Blocked("Invalid resume run ID; expected a safe single path segment")
+    return run_id
+
+
+def resume_checkpoint_uri(*, run_id: str, name: str = "latest.pt") -> str:
+    """Build the exact S3 object URI for one file in a resumable run."""
+    validate_resume_id(run_id)
+    return f"s3://{BUCKET}/{CHECKPOINT_BASE}/{run_id}/{name}"
+
+
+def download_resume_checkpoint(*, journal: Journal, directory: Path, run_id: str) -> Path:
+    """Download latest.pt into a private local iteration directory without touching S3 best files."""
+    validate_resume_id(run_id)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory.chmod(0o700)
+    destination = directory / "latest.pt"
+    temporary = directory / f".{run_id}-latest.pt.tmp"
+    temporary.unlink(missing_ok=True)
+    uri = resume_checkpoint_uri(run_id=run_id, name="latest.pt")
+    log_directory = getattr(journal, "directory", None)
+    log_path = (
+        Path(log_directory) if isinstance(log_directory, (str, Path)) else directory
+    ) / "resume.log"
+    try:
+        journal.run(
+            args=[
+                "aws", "s3", "cp", uri, str(temporary), "--profile", PROFILE,
+                "--region", REGION, "--only-show-errors",
+            ],
+            timeout=900,
+            log_path=log_path,
+            description="Download resume checkpoint latest.pt from S3",
+            console_output=False,
+        )
+        if not temporary.is_file() or temporary.stat().st_size <= 0:
+            raise Blocked("Downloaded resume checkpoint is missing or empty")
+        temporary.chmod(0o600)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination
+
+
+def require_s3_checkpoint_file(*, journal: Journal, run_id: str, name: str) -> None:
+    """Verify a required S3 object exists using read-only metadata, preserving its contents."""
+    uri = resume_checkpoint_uri(run_id=run_id, name=name)
+    key = f"{CHECKPOINT_BASE}/{run_id}/{name}"
+    result = journal.run(
+        args=[
+            "aws", "s3api", "head-object", "--bucket", BUCKET, "--key", key,
+            "--profile", PROFILE, "--region", REGION,
+        ],
+        check=False,
+        sensitive=True,
+        description=f"Verify S3 resume artifact {name} exists",
+    )
+    if result.returncode == 0:
+        return
+    details = f"{getattr(result, 'stderr', '')} {getattr(result, 'stdout', '')}"
+    if "(404)" in details or "Not Found" in details or "404" in details:
+        raise Blocked(f"Required S3 resume checkpoint file is missing: {uri}")
+    raise Blocked(f"Cannot verify S3 resume checkpoint file {uri}; check AWS access")
+
+
+def check_no_live_resume_writer(*, root: Path, run_id: str, current: Path) -> None:
+    """Refuse to resume a run that may still have another live or unclosed writer."""
+    from training_control import watcher_status
+
+    for state_path in sorted(root.glob("*/*/state.json")):
+        iteration = state_path.parent
+        if iteration.resolve() == current.resolve():
+            continue
+        try:
+            state = json.loads(state_path.read_text())
+            manifest_path = iteration / "manifest.json"
+            manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        except (OSError, ValueError) as error:
+            raise Blocked(f"Cannot inspect existing iteration state: {iteration}") from error
+        if not isinstance(state, dict) or not isinstance(manifest, dict):
+            raise Blocked(f"Malformed existing iteration state: {iteration}")
+        resume = manifest.get("resume") if isinstance(manifest.get("resume"), dict) else {}
+        matches = (
+            state.get("remote_run_name") == run_id
+            or manifest.get("resume_run_id") == run_id
+            or resume.get("run_id") == run_id
+        )
+        # A watcher can already be backing up a fresh run before handoff learns its ID.
+        unidentified = state.get("training_launch_requested") and not (
+            state.get("remote_run_name") or resume.get("run_id")
+        )
+        if not matches and not unidentified:
+            continue
+        identity = state.get("instance_id")
+        run_dir = None
+        watcher = "missing"
+        if type(identity) is int and identity > 0 and not isinstance(identity, bool):
+            run_dir = REPO / f".vast-train-local/nano-pi0-{identity}"
+            watcher = watcher_status(directory=run_dir, identity=identity)
+        report = run_dir / "report.txt" if run_dir is not None else None
+        launched = (
+            state.get("training_launch_requested") is True
+            or state.get("status") in ACTIVE_RUN_STATUSES
+        )
+        if watcher != "missing" or (launched and (report is None or not report.is_file())):
+            raise Blocked(
+                f"Concurrent or unresolved live writer for run {run_id} in {iteration}; "
+                "wait for terminal cleanup before resuming"
+            )
 
 
 def validate_local_dataset(config: dict) -> None:

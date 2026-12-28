@@ -4,11 +4,12 @@ import hashlib
 import random
 
 import torch
-from torch.utils.data import DataLoader, RandomSampler, Subset
+from torch.utils.data import DataLoader, Subset
 
 from nano_pi0.dataset import LiberoSpatialDataset
 from nano_pi0.normalizer import Normalizer
 from nano_pi0.training.config import dataset_paths
+from nano_pi0.training.sampler import ResumableShuffledSampler, prepare_train_iterator
 
 
 def split_episodes(*, dataset, fraction: float, seed: int):
@@ -114,10 +115,12 @@ def build_data(config):
         "num_workers": config["num_workers"],
         "pin_memory": config["pin_memory"],
     }
-    # Worker restarts must not advance the generator used for shuffling.
-    sampler = None
-    if config["shuffle"]:
-        sampler = RandomSampler(train_set, generator=torch.Generator().manual_seed(seed))
+    # Per-epoch orders depend only on seed and epoch, never on worker restarts.
+    sampler = ResumableShuffledSampler(
+        data_source=train_set,
+        seed=seed,
+        shuffle=config["shuffle"],
+    )
     train_loader = DataLoader(
         dataset=train_set,
         sampler=sampler,

@@ -89,6 +89,7 @@ class VastWandbTest(unittest.TestCase):
         uv.write_text('''#!/bin/bash
 while ! test -f .vast-train/state/run-status; do sleep 0.01; done
 printf '%s' "${WANDB_API_KEY:-}" > delivered
+printf '%s ' "$@" > arguments
 echo "received: ${WANDB_API_KEY:-}"
 ''')
         uv.chmod(0o700)
@@ -98,13 +99,15 @@ echo "received: ${WANDB_API_KEY:-}"
         credential = control / "wandb.key"
         credential.write_text(key + "\n")
         delivered = self.root / "delivered"
+        (control / "resume.pt").write_bytes(b"checkpoint")
         for enabled, expected in [("no", ""), ("yes", key), ("yes", None)]:
             for marker in (control / "state").iterdir():
                 marker.unlink()
             delivered.unlink(missing_ok=True)
             result = subprocess.run(
                 ["bash", "-c", runner], capture_output=True, text=True, timeout=5,
-                env={**os.environ, "WANDB_ENABLED": enabled, "WANDB_API_KEY": "stale-remote-key",
+                env={**os.environ, "WANDB_ENABLED": enabled, "RESUME_ENABLED": enabled,
+                     "WANDB_API_KEY": "stale-remote-key",
                      "TRAIN_CONFIG": str(control / "train-config.yaml")})
             self.assertNotIn(key, result.stdout + result.stderr)
             self.assertNotIn(key, (control / "logs/training.log").read_text())
@@ -115,4 +118,6 @@ echo "received: ${WANDB_API_KEY:-}"
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(delivered.read_text(), expected)
+                args = (self.root / "arguments").read_text()
+                self.assertEqual(f"--resume {control}/resume.pt" in args, enabled == "yes")
             self.assertEqual(credential.exists(), enabled == "no")

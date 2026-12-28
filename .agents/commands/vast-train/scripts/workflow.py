@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Launch one fresh nano-pi0 training run on Vast.ai with durable local logs.
+"""Launch one fresh or resumed nano-pi0 training run on Vast.ai with durable local logs.
 
+--resume stages and validates an S3 latest.pt before any rental is authorized.
 --plan validates and snapshots the config without any Vast/AWS operations.
 Exit 0 means planned or handed off, 1 blocked, 2 invalid input, 130 interrupted.
 """
@@ -9,6 +10,7 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,13 +24,17 @@ from workflow_common import (
     BUCKET, CHECKPOINT_BASE, DATASET_PATH, DEFAULT_BRANCH, REPO, RUNS_BASE, Blocked, Journal,
     atomic_write, atomic_write_bytes, digest, git_preflight, lock, now, validate_branch, write_json,
 )
-from provision import cleanup_unlaunched, local_preflight, provision
+from provision import (
+    check_no_live_resume_writer, cleanup_unlaunched, download_resume_checkpoint,
+    local_preflight, provision, require_s3_checkpoint_file, validate_resume_id,
+)
 from setup_run import handoff, launch, setup
 from supervisor import check_previous, start_supervisor
 
 sys.path.insert(0, str(REPO))
 from nano_pi0.benchmarking import dataloader, evaluation
 from nano_pi0.training.checkpoint import FORMAT_VERSION
+from nano_pi0.training.resume import read_training_checkpoint
 from nano_pi0.training.config import load_config
 
 ROOT = REPO / ".vast-train-local/runs"
@@ -39,6 +45,8 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="training YAML config path")
     parser.add_argument("--branch", help=f"Git branch (default: {DEFAULT_BRANCH})")
     parser.add_argument("--expected-commit", help="optional caller-pinned full Git SHA")
+    parser.add_argument("--resume", metavar="RUN_ID",
+                        help="resume training from s3://.../checkpoints/<RUN_ID>/latest.pt")
     parser.add_argument("--plan", action="store_true",
                         help="validate and snapshot the config without Vast/AWS operations")
     args = parser.parse_args(argv)
@@ -47,6 +55,11 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     if args.branch is not None:
         try:
             validate_branch(args.branch)
+        except Blocked as error:
+            parser.error(str(error))
+    if args.resume is not None:
+        try:
+            validate_resume_id(args.resume)
         except Blocked as error:
             parser.error(str(error))
     return args
@@ -125,6 +138,77 @@ def validate_training_config(*, config_path: Path) -> dict:
     return config
 
 
+def required_resume_best_files(*, state: dict, config: dict) -> list[str]:
+    """Derive which S3 best checkpoints must already exist for a resumable state."""
+    if config.get("checkpoint", {}).get("save_best") is not True:
+        return []
+    required = []
+    best_val_loss = state.get("best_val_loss")
+    if (isinstance(best_val_loss, (int, float)) and not isinstance(best_val_loss, bool)
+            and math.isfinite(best_val_loss)):
+        required.append("best_validation.pt")
+    if state.get("best_success_rate") is not None or state.get("best_success_step") is not None:
+        required.append("best.pt")
+    return required
+
+
+def validate_resume_checkpoint(*, state: object, config: dict, run_id: str) -> dict:
+    """Reject checkpoints from another run/config or already completed without pending rollout."""
+    if not isinstance(state, dict):
+        raise Blocked("Resume checkpoint payload is not a mapping")
+    if state.get("run_id") != run_id:
+        raise Blocked(
+            f"Resume checkpoint run_id {state.get('run_id')!r} does not match requested {run_id!r}"
+        )
+    if state.get("config") != config:
+        raise Blocked("Resume checkpoint config does not match the selected training config")
+    completed = state.get("completed")
+    if completed is None:
+        global_step = state.get("global_step")
+        num_steps = config.get("num_steps")
+        completed = (
+            type(global_step) is int and type(num_steps) is int and global_step >= num_steps
+        )
+    if completed and state.get("rollout_pending") is not True:
+        raise Blocked(
+            "Resume checkpoint is from a completed run without a pending rollout; refusing to resume"
+        )
+    return state
+
+
+def prepare_resume(
+    *,
+    journal: Journal,
+    directory: Path,
+    config: dict,
+    run_id: str,
+    root: Path | None = None) -> dict:
+    """Validate and privately stage one S3 latest.pt before any rental is authorized."""
+    validate_resume_id(run_id)
+    root = ROOT if root is None else root
+    check_no_live_resume_writer(root=root, run_id=run_id, current=directory)
+    local_path = download_resume_checkpoint(
+        journal=journal, directory=directory / "resume", run_id=run_id)
+    try:
+        state = read_training_checkpoint(path=local_path, config=config)
+    except Exception as error:
+        raise Blocked(f"Invalid resume checkpoint latest.pt: {error}") from error
+    validate_resume_checkpoint(state=state, config=config, run_id=run_id)
+    required_best = required_resume_best_files(state=state, config=config)
+    # Inspect best objects read-only so existing S3 best checkpoints are preserved.
+    for name in required_best:
+        require_s3_checkpoint_file(journal=journal, run_id=run_id, name=name)
+    return {
+        "run_id": run_id,
+        "s3_uri": f"s3://{BUCKET}/{CHECKPOINT_BASE}/{run_id}/latest.pt",
+        "checkpoint": f"resume/{local_path.name}",
+        "sha256": digest(local_path),
+        "global_step": state.get("global_step"),
+        "rollout_pending": state.get("rollout_pending") is True,
+        "required_best_files": required_best,
+    }
+
+
 def check_benchmark_pin(sha256: str) -> None:
     """Block verified v8 artifacts even when evaluation inputs exist only on S3."""
     v8_pins = {
@@ -140,7 +224,8 @@ def check_benchmark_pin(sha256: str) -> None:
 
 
 def create_iteration(*, directory: Path, source: Path, journal: Journal,
-                     expected_commit: str | None, branch: str) -> tuple[dict, dict, dict]:
+                     expected_commit: str | None, branch: str,
+                     resume: str | None = None) -> tuple[dict, dict, dict]:
     commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
     snapshot = directory / "inputs" / f"000-{source.name}"
     atomic_write_bytes(path=snapshot, content=source.read_bytes())
@@ -168,6 +253,17 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
             else "training"
         ),
     }
+    if resume is not None:
+        if manifest["mode"] != "training" or any(
+            snapshot.read_bytes() == path.read_bytes()
+            for path in (candidate.CONFIG, REPO / "configs/benchmark-rollouts.yaml")
+        ):
+            raise Blocked("--resume is supported only for training configs")
+        manifest["resume_run_id"] = resume
+        manifest["resume"] = {
+            "run_id": resume,
+            "s3_uri": f"s3://{BUCKET}/{CHECKPOINT_BASE}/{resume}/latest.pt",
+        }
     write_json(path=directory / "manifest.json", value=manifest)
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
     journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
@@ -189,6 +285,13 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
         rows.append(f"Instance: {state['instance_id']}")
     if state.get("failure_cleanup"):
         rows.append(f"Failure cleanup: {state['failure_cleanup']}")
+    resume = manifest.get("resume") or state.get("resume")
+    if resume:
+        rows.append(
+            f"Resume from: {resume.get('run_id')} "
+            f"(global_step={resume.get('global_step', 'unknown')}, "
+            f"sha256={resume.get('sha256', 'pending')})"
+        )
     if state.get("run"):
         run = state["run"]
         rows.append(f"Offer price: ${run.get('offer', {}).get('dph_total', 'unknown')}/h; "
@@ -245,7 +348,8 @@ def main(*, argv: list[str] | None = None) -> int:
                 journal.progress(text=f"Iteration: {directory.name}\nLogs: {directory}")
                 journal.set_stage(text="Git preflight and immutable config snapshot")
                 manifest, state, config = create_iteration(directory=directory, source=source, journal=journal,
-                                                           expected_commit=args.expected_commit, branch=branch)
+                                                           expected_commit=args.expected_commit, branch=branch,
+                                                           resume=args.resume)
                 save_state(directory=directory, manifest=manifest, state=state, journal=journal)
                 journal.event(kind="driver_started", pid=os.getpid(), plan=args.plan)
                 if args.plan:
@@ -258,6 +362,16 @@ def main(*, argv: list[str] | None = None) -> int:
                 locks.enter_context(lock(ROOT.parent / "provision.lock"))
                 journal.set_stage(text="Local preflight and S3 bucket")
                 local_preflight(journal, config=config)
+                if args.resume is not None:
+                    journal.set_stage(text="Downloading and validating resume checkpoint")
+                    resume = prepare_resume(
+                        journal=journal, directory=directory, config=config,
+                        run_id=args.resume, root=ROOT)
+                    manifest["resume_run_id"] = resume["run_id"]
+                    manifest["resume"] = resume
+                    write_json(path=directory / "manifest.json", value=manifest)
+                    state["resume"] = resume
+                    save_state(directory=directory, manifest=manifest, state=state, journal=journal)
                 check_previous(root=ROOT, journal=journal)
                 supervisor = start_supervisor(journal)
                 journal.supervisor = supervisor

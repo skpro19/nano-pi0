@@ -43,13 +43,15 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
         "decoder.bias": torch.ones(2) + shift,
     }
     return {
-        "format_version": 9,
+        "format_version": 10,
         "run_id": run_id,
         "global_step": step,
         "val_loss": 0.47,
         "success_rate": success_rate,
         "best_val_loss": 0.47,
         "best_success_rate": success_rate,
+        "best_success_step": step if success_rate is not None else None,
+        "rollout_pending": False,
         "config": _config(),
         "episode_split": {
             "train": [["task_a", "demo_0"]],
@@ -63,12 +65,20 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
             "heads": 2,
         },
         "action_expert": expert,
+        "optimizer": {"state": {}, "param_groups": [{"lr": 0.001}]},
         "normalizer": {
             "actions_mean": torch.zeros(7),
             "actions_std": torch.ones(7),
             "robot_states_mean": torch.zeros(8),
             "robot_states_std": torch.ones(8),
             "eps": 1e-8,
+        },
+        "train_metric": {"total": torch.zeros((), dtype=torch.float64), "count": 0},
+        "rng_state": {
+            "python": (3, (0,) * 625, None),
+            "numpy": ("MT19937", torch.zeros(624, dtype=torch.uint32), 0, 0, 0.0),
+            "cpu": torch.zeros(16, dtype=torch.uint8),
+            "cuda": [],
         },
     }
 
@@ -111,7 +121,7 @@ class CheckpointInputTests(unittest.TestCase):
 
     def test_inspect_rejects_older_format_before_schema_use(self):
         state = _checkpoint()
-        state["format_version"] = 8
+        state["format_version"] = 9
         with TemporaryDirectory() as root:
             path = self._write(root=root, name="old.pt", state=state)
             with self.assertRaisesRegex(ValueError, "Unsupported checkpoint format"):

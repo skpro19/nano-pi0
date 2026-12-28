@@ -145,12 +145,12 @@ class CheckpointTests(unittest.TestCase):
         self.config["tensorboard"]["log_every_n_steps"] = 2
         self.config["rollout"] = {"enabled": True, "every_n_steps": 2}
         trials = [{"task": "pick", "success": True}] * 4
-        # Each row contains batch start, batch ready, update done, then optional rollout bounds.
+        # Each row contains batch start, update done, then optional rollout bounds.
         timestamps = [
-            0, 1, 4,
-            100, 102, 104, 110, 130,
-            200, 201, 202,
-            300, 301, 302, 310, 342,
+            0, 4,
+            100, 104, 110, 130,
+            200, 202,
+            300, 302, 310, 342,
         ]
         with (
             patch("scripts.train.perf_counter", side_effect=timestamps),
@@ -162,7 +162,6 @@ class CheckpointTests(unittest.TestCase):
         val = EventAccumulator(str(logs / "val")).Reload()
         for stream, tag, expected in (
             (train, "perf/train_steps_per_sec", [0.25, 0.5]),
-            (train, "perf/data_wait_fraction", [0.375, 0.5]),
             (val, "perf/rollout_duration_sec", [20, 32]),
         ):
             events = stream.Scalars(tag)

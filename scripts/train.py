@@ -60,7 +60,6 @@ def run_training(*, config, device):
     train_metric = EpochMSE(device)
     iterator = None
     training_seconds = 0.0
-    data_wait_seconds = 0.0
     log_interval = logging["log_every_n_steps"]
     with tensorboard_writer(
         settings=logging,
@@ -68,7 +67,7 @@ def run_training(*, config, device):
         run_id=run.run_id,
     ) as writer:
         while run.global_step < config["num_steps"]:
-            # Include iterator startup and epoch transitions in exposed batch wait.
+            # Include iterator startup and epoch transitions in the training timing window.
             started = perf_counter()
             if iterator is None:
                 iterator = iter(train_loader)
@@ -77,7 +76,6 @@ def run_training(*, config, device):
             except StopIteration:
                 iterator = iter(train_loader)
                 batch = next(iterator)
-            data_wait_seconds += perf_counter() - started
 
             loss, elements, run.global_step = train_step(
                 model=model,
@@ -104,9 +102,7 @@ def run_training(*, config, device):
                 training_seconds += perf_counter() - started
                 if log_due:
                     writer.train.add_scalar("perf/train_steps_per_sec", log_interval / training_seconds, step)
-                    writer.train.add_scalar("perf/data_wait_fraction", data_wait_seconds / training_seconds, step)
                     training_seconds = 0.0
-                    data_wait_seconds = 0.0
 
             train_loss = None
             val_loss = None

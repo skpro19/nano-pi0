@@ -27,8 +27,6 @@ def _train_metrics():
         "train_end": None,
         "train_s": None,
         "steps": 0,
-        "validation": None,
-        "validations": [],
     }
 
 
@@ -47,7 +45,6 @@ def train_interval(*, config, ready, start):
 
     metrics = _train_metrics()
     writer = train.tensorboard_writer
-    validate = train.validate
     train_step = train.train_step
 
     @contextmanager
@@ -63,13 +60,6 @@ def train_interval(*, config, ready, start):
             finally:
                 metrics["train_end"] = perf_counter()
 
-    def validation(**kwargs):
-        value = validate(**kwargs)
-        loss = float(value)
-        metrics["validation"] = loss
-        metrics["validations"].append(loss)
-        return value
-
     def step(*args, **kwargs):
         result = train_step(*args, **kwargs)
         metrics["steps"] += 1
@@ -77,7 +67,6 @@ def train_interval(*, config, ready, start):
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(train, "tensorboard_writer", start_loop))
-        stack.enter_context(patch.object(train, "validate", validation))
         stack.enter_context(patch.object(train, "train_step", step))
         train.run_training(config=config, device=torch.device("cuda"))
 

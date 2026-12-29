@@ -1,7 +1,6 @@
 """Save training checkpoints without copying frozen VLM weights."""
 
 from datetime import datetime
-import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -10,8 +9,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 13 requires the GPU-resident feature-cache setting alongside cached identity.
-FORMAT_VERSION = 13
+# Version 14 removes training-time scoring from checkpoint payloads.
+FORMAT_VERSION = 14
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",
@@ -118,10 +117,6 @@ class CheckpointRun:
         self.train_metric = train_metric
         self.run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
         self.global_step = 0
-        self.best_val_loss = math.inf
-        self.best_success_rate = None
-        self.best_success_step = None
-        self.rollout_pending = False
         self.feature_identity = feature_identity
         if not self.settings["enabled"] and resume_state is None:
             return
@@ -132,7 +127,7 @@ class CheckpointRun:
             self._restore(resume_state)
 
     def _restore(self, state):
-        """Restore validated weights, optimizer, normalizer, scores and progress."""
+        """Restore validated weights, optimizer, normalizer and progress."""
         if state["episode_split"] != self.split:
             raise ValueError("Incompatible dataset or episode split")
         if state["model_identity"] != self.identity:
@@ -146,10 +141,6 @@ class CheckpointRun:
             setattr(self.normalizer, key, state["normalizer"][key])
         self.run_id = state["run_id"]
         self.global_step = state["global_step"]
-        self.best_val_loss = state["best_val_loss"]
-        self.best_success_rate = state["best_success_rate"]
-        self.best_success_step = state["best_success_step"]
-        self.rollout_pending = state["rollout_pending"]
         saved_metric = state["train_metric"]
         total = saved_metric["total"].reshape(()).to(
             device=self.train_metric.total.device,
@@ -163,28 +154,12 @@ class CheckpointRun:
         *,
         step,
         train_loss,
-        val_loss,
-        success_rate,
-        pending_metrics,
-        rollout_pending=False):
-        """Track every finite improvement independently from periodic saves."""
+        pending_metrics):
+        """Publish an immutable periodic snapshot and update latest.pt."""
         if not self.settings["enabled"]:
             return
-        improved = val_loss is not None and math.isfinite(val_loss) and val_loss < self.best_val_loss
-        if improved:
-            self.best_val_loss = val_loss
-        rollout_improved = (
-            success_rate is not None
-            and 0 <= success_rate <= 1
-            and (self.best_success_rate is None or success_rate > self.best_success_rate)
-        )
-        if rollout_improved:
-            self.best_success_rate = success_rate
-            self.best_success_step = step
-        self.rollout_pending = bool(rollout_pending)
-        save_best = (improved or rollout_improved) and self.settings["save_best"]
         save_latest = step % self.settings["save_every_n_steps"] == 0 or step == self.config["num_steps"]
-        if not (save_latest or save_best):
+        if not save_latest:
             return
 
         from nano_pi0.training.resume import capture_rng
@@ -194,12 +169,6 @@ class CheckpointRun:
             "run_id": self.run_id,
             "global_step": step,
             "train_loss": train_loss,
-            "val_loss": val_loss,
-            "best_val_loss": self.best_val_loss,
-            "success_rate": success_rate,
-            "best_success_rate": self.best_success_rate,
-            "best_success_step": self.best_success_step,
-            "rollout_pending": bool(rollout_pending),
             "completed": step == self.config["num_steps"],
             "pending_metrics": dict(pending_metrics),
             "config": self.config,
@@ -216,9 +185,5 @@ class CheckpointRun:
             "rng_state": capture_rng(),
         }
         directory = PROJECT_ROOT / self.settings["save_dir"] / self.run_id
-        if save_best and improved:
-            _atomic_save(state=state, path=directory / "best_validation.pt")
-        if save_best and rollout_improved:
-            _atomic_save(state=state, path=directory / "best.pt")
-        if save_latest:
-            _atomic_save(state=state, path=directory / "latest.pt")
+        _atomic_save(state=state, path=directory / f"step_{step:08d}.pt")
+        _atomic_save(state=state, path=directory / "latest.pt")

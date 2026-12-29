@@ -28,7 +28,6 @@ def _config():
             "enabled": True,
             "save_dir": "outputs/checkpoints",
             "save_every_n_steps": 200,
-            "save_best": True,
         },
         "log_every_n_steps": 10,
         "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
@@ -120,10 +119,6 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(kwargs["run_id"], "test-run")
             yield nullcontext()
 
-        def validate(**kwargs):
-            events.append("validate")
-            return 0.25
-
         def run_training(*, config, device):
             self.assertEqual(device, workload.torch.device("cuda"))
             self.assertEqual(config["num_steps"], 200)
@@ -139,21 +134,18 @@ class WorkloadTests(unittest.TestCase):
             self.assertNotEqual(config["checkpoint"]["save_dir"], original["checkpoint"]["save_dir"])
             self.assertNotEqual(config["tensorboard"]["log_dir"], original["tensorboard"]["log_dir"])
             with workload.train.tensorboard_writer(settings=config["tensorboard"],
-                                                   has_validation=True, run_id="test-run"):
-                workload.train.validate(model=None, normalizer=None, dataloader=None,
-                                        device=None, seed=42)
+                                                   has_validation=False, run_id="test-run"):
                 workload.train.train_step()
 
         with (
             patch.object(workload.train, "run_training", run_training),
             patch.object(workload.train, "tensorboard_writer", writer),
-            patch.object(workload.train, "validate", validate),
             patch.object(workload.train, "train_step", lambda: ("loss", 1, 1)),
             patch.object(workload, "perf_counter", side_effect=[100.0, 112.5]),
         ):
             metrics = workload.train_interval(config=original, ready=ready, start=start)
 
-        self.assertEqual(events, ["ready", ("wait", 1800), "validate"])
+        self.assertEqual(events, ["ready", ("wait", 1800)])
         ready.set.assert_called_once_with()
         start.wait.assert_called_once_with(timeout=1800)
         self.assertEqual(metrics["train_start"], 100.0)
@@ -161,8 +153,7 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(metrics["train_s"], 12.5)
         self.assertEqual(metrics["steps"], 1)
         self.assertEqual(metrics["train_steps"], 1)
-        self.assertEqual(metrics["validation"], 0.25)
-        self.assertEqual(metrics["validations"], [0.25])
+        self.assertNotIn("validation", metrics)
         json.dumps(metrics, allow_nan=False)
         # Caller configuration is never mutated.
         self.assertEqual(original, _config())
@@ -178,7 +169,7 @@ class WorkloadTests(unittest.TestCase):
 
         def run_training(*, config, device):
             with workload.train.tensorboard_writer(settings=config["tensorboard"],
-                                                   has_validation=True, run_id="test-run"):
+                                                   has_validation=False, run_id="test-run"):
                 pass
 
         with (

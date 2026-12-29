@@ -1,7 +1,6 @@
 """Validate training checkpoints and restore stochastic state after setup."""
 
 from pathlib import Path
-import math
 import random
 
 import numpy as np
@@ -13,17 +12,12 @@ from nano_pi0.training.checkpoint import read_checkpoint
 TRAINING_REQUIRED_KEYS = (
     "run_id",
     "global_step",
-    "best_val_loss",
-    "best_success_rate",
-    "best_success_step",
-    "rollout_pending",
     "optimizer",
     "rng_state",
     "train_metric",
     "completed",
     "pending_metrics",
     "train_loss",
-    "val_loss",
 )
 RNG_KEYS = ("python", "numpy", "cpu", "cuda")
 TRAIN_METRIC_KEYS = ("total", "count")
@@ -108,36 +102,8 @@ def _validate_training_state(*, state, config):
     global_step = state["global_step"]
     if type(global_step) is not int or not 1 <= global_step <= config["num_steps"]:
         raise ValueError("Invalid checkpoint global_step")
-    best_val_loss = state["best_val_loss"]
-    if (
-        isinstance(best_val_loss, bool)
-        or not isinstance(best_val_loss, (int, float))
-        or math.isnan(best_val_loss)
-        or best_val_loss < 0
-    ):
-        raise ValueError("Invalid checkpoint best_val_loss")
-    best_success_rate = state["best_success_rate"]
-    if best_success_rate is not None and (
-        isinstance(best_success_rate, bool)
-        or not isinstance(best_success_rate, (int, float))
-        or not math.isfinite(best_success_rate)
-        or not 0 <= best_success_rate <= 1
-    ):
-        raise ValueError("Invalid checkpoint best_success_rate")
-    best_success_step = state["best_success_step"]
-    if best_success_step is not None and (
-        type(best_success_step) is not int
-        or best_success_step < 0
-        or best_success_step > global_step
-    ):
-        raise ValueError("Invalid checkpoint best_success_step")
-    if type(state["rollout_pending"]) is not bool:
-        raise ValueError("Invalid checkpoint rollout_pending")
     if state["completed"] is not (global_step == config["num_steps"]):
         raise ValueError("Invalid checkpoint completed flag")
-    rollout = config["rollout"]
-    if state["rollout_pending"] and (not rollout["enabled"] or global_step % rollout["every_n_steps"]):
-        raise ValueError("Unscheduled pending rollout")
     metrics = state["pending_metrics"]
     if not isinstance(metrics, dict) or (metrics and metrics.get("global_step") != global_step):
         raise ValueError("Invalid pending_metrics")
@@ -160,7 +126,7 @@ def read_training_checkpoint(*, path, config):
     """Load a safe training checkpoint and validate it before model construction."""
     state = read_checkpoint(path)
     _validate_training_state(state=state, config=config)
-    if state["completed"] and not state["rollout_pending"]:
+    if state["completed"]:
         raise ValueError("Cannot resume a completed training run")
     return state
 

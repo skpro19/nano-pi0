@@ -48,7 +48,6 @@ checkpoint:
   enabled: true
   save_dir: outputs/checkpoints
   save_every_n_steps: 200
-  save_best: true
 
 log_every_n_steps: 1
 

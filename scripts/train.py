@@ -14,12 +14,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from nano_pi0.nano_pi0 import NanoPi0, VlmMetadata
 from nano_pi0.training.checkpoint import CheckpointRun
-from nano_pi0.training.config import (
-    CONFIG_PATH,
-    dataset_paths,
-    feature_cache_path,
-    load_config,
-)
+from nano_pi0.training.config import CONFIG_PATH, feature_cache_path, load_config
 from nano_pi0.training.data import build_data, dataset_digest, prepare_train_iterator
 from nano_pi0.training.features import (
     FeatureCache,
@@ -29,9 +24,8 @@ from nano_pi0.training.features import (
 from nano_pi0.training.resident import ResidentData
 from nano_pi0.training.resume import read_training_checkpoint, restore_rng
 from nano_pi0.training.sampler import prepare_index_batches
-from nano_pi0.training.engine import train_step, validate
+from nano_pi0.training.engine import train_step
 from nano_pi0.training.logging import log_summary, tensorboard_writer
-from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.metrics import EpochMSE
 from nano_pi0.training.tracking import wandb_writer
 
@@ -55,7 +49,6 @@ def train(*, config_path=CONFIG_PATH, resume=None):
 def run_training(*, config, device, resume=None):
     """Start or resume training up to the configured absolute step limit."""
     state = read_training_checkpoint(path=resume, config=config) if resume is not None else None
-    validation = config["validation"]
     random.seed(config["seed"])
     np.random.seed(config["seed"] % (2**32))
     torch.manual_seed(config["seed"])
@@ -116,8 +109,7 @@ def run_training(*, config, device, resume=None):
         val_loader=val_loader,
     )
     print(f"Run {run.run_id}: starting at step {run.global_step}")
-    rollout = config["rollout"]
-    report_interval = validation["every_n_steps"]
+    report_interval = config["checkpoint"]["save_every_n_steps"]
     iterator = None
     training_seconds = 0.0
     log_interval = config["log_every_n_steps"]
@@ -125,8 +117,7 @@ def run_training(*, config, device, resume=None):
     with (
         tensorboard_writer(
             settings=config["tensorboard"],
-            # Rollout metrics share the validation stream, even without offline loss.
-            has_validation=val_loader is not None or rollout["enabled"],
+            has_validation=False,
             run_id=run.run_id,
         ) as tensorboard,
         wandb_writer(config=config, run_id=run.run_id, tensorboard=tensorboard, resume_state=state) as tracking,
@@ -135,11 +126,6 @@ def run_training(*, config, device, resume=None):
         # Initialization (including the SDK) must not consume the restored RNG stream.
         if state is not None:
             restore_rng(state["rng_state"])
-            if run.rollout_pending:
-                _finish_rollout(
-                    run=run, device=device, writer=writer, tracking=tracking,
-                    train_loss=state["train_loss"], val_loss=state["val_loss"],
-                )
             if tracking is not None:
                 tracking.commit()
             del state
@@ -182,13 +168,12 @@ def run_training(*, config, device, resume=None):
 
             step = run.global_step
             report = step % report_interval == 0 or step == config["num_steps"]
-            rollout_due = rollout["enabled"] and step % rollout["every_n_steps"] == 0
             checkpoint_enabled = config["checkpoint"]["enabled"]
-            save_due = checkpoint_enabled and (report or step % config["checkpoint"]["save_every_n_steps"] == 0)
+            save_due = checkpoint_enabled and report
             if writer is not None:
                 log_due = step % log_interval == 0
                 # Finish queued work only at timing boundaries, not on every step.
-                if device.type == "cuda" and (log_due or report or save_due or rollout_due):
+                if device.type == "cuda" and (log_due or report or save_due):
                     torch.cuda.synchronize(device)
                 training_seconds += perf_counter() - started
                 if log_due:
@@ -198,96 +183,25 @@ def run_training(*, config, device, resume=None):
                     training_seconds = 0.0
 
             train_loss = None
-            val_loss = None
             if report:
                 train_loss = train_metric.mean()
                 # Save the accumulator for the next step, not the completed reporting window.
                 train_metric.reset()
-                # Only report validation results computed during this interval.
-                if val_loader is not None and step % validation["every_n_steps"] == 0:
-                    validation_source = (
-                        resident.validation_batches(batch_size=config["batch_size"])
-                        if resident is not None
-                        else val_loader
-                    )
-                    val_loss = validate(
-                        model=model,
-                        normalizer=normalizer,
-                        dataloader=validation_source,
-                        device=device,
-                        seed=config["seed"],
-                        feature_cache=feature_cache,
-                        pre_normalized=pre_normalized,
-                    )
                 log_summary(
                     writer=writer,
                     step=step,
                     train_loss=train_loss,
-                    val_loss=val_loss,
+                    val_loss=None,
                 )
 
             if save_due:
-                # Publish a checkpoint before expensive rollout evaluation so backup discovery can start.
                 run.save_step(
                     step=step,
                     train_loss=train_loss if train_loss is not None else train_metric.mean(),
-                    val_loss=val_loss,
-                    success_rate=None,
-                    rollout_pending=rollout_due,
                     pending_metrics=tracking.pending if tracking else {},
                 )
-
-            # Rollout selection is independent of validation loss and periodic saves.
-            if rollout_due:
-                _finish_rollout(
-                    run=run, device=device, writer=writer, tracking=tracking,
-                    train_loss=train_loss, val_loss=val_loss,
-                )
             # Publish the checkpoint before sending this step's complete metric row.
-            if tensorboard is not None and (report or rollout_due):
+            if tensorboard is not None and report:
                 tensorboard.flush()
             if tracking is not None:
                 tracking.commit()
-
-
-def _finish_rollout(
-    *,
-    run,
-    device,
-    writer,
-    tracking,
-    train_loss,
-    val_loss):
-    """Score a completed optimizer step from configured tasks, including resume recovery."""
-    step = run.global_step
-    started = perf_counter()
-    load_vlm = getattr(run.model, "load_vlm", None)
-    if callable(load_vlm):
-        load_vlm()
-    task_files = dataset_paths(run.config["dataset"])
-    trials = evaluate_rollouts(
-        model=run.model, normalizer=run.normalizer, device=device,
-        task_files=task_files, settings=run.config["rollout"],
-    )
-    duration = perf_counter() - started
-    summary = summarize_rollouts(trials=trials)
-    score = summary["overall"]["success_rate"]
-    print(f"Step {step}: rollout success {score:.1%}")
-    if writer is not None:
-        writer.val.add_scalar("perf/rollout_duration_sec", duration, step)
-        writer.val.add_scalar("rollout/overall/success_rate", score, step)
-        for task, metrics in summary["per_task"].items():
-            writer.val.add_scalar(f"rollout/{task}/success_rate", metrics["success_rate"], step)
-    if run.settings["enabled"]:
-        run.save_step(
-            step=step,
-            train_loss=train_loss if train_loss is not None else run.train_metric.mean(),
-            val_loss=val_loss,
-            success_rate=score,
-            pending_metrics=tracking.pending if tracking else {},
-        )
-
-
-if __name__ == "__main__":
-    args = parse_args()
-    train(config_path=args.config, resume=args.resume)

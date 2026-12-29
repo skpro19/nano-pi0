@@ -39,7 +39,7 @@ class FakeRemoteRun:
 
 class WandbResumeTest(unittest.TestCase):
     def setUp(self):
-        """Isolate outputs and replace both native W&B entry points."""
+        """Replace both native W&B entry points and isolate local outputs."""
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(tracking, "PROJECT_ROOT", self.root))
         self.config = {"wandb": {"enabled": True, "project": "nano-pi0"}}
@@ -50,13 +50,7 @@ class WandbResumeTest(unittest.TestCase):
 
     @staticmethod
     def resume_state(**overrides):
-        state = {
-            "global_step": 10,
-            "rollout_pending": False,
-            "best_success_rate": 0.75,
-            "best_success_step": 8,
-            "pending_metrics": {},
-        }
+        state = {"global_step": 10, "pending_metrics": {}}
         state.update(overrides)
         return state
 
@@ -82,8 +76,6 @@ class WandbResumeTest(unittest.TestCase):
             tensorboard=None,
             resume_state=self.resume_state(global_step=10),
         ) as writer:
-            self.assertEqual(writer.best_success, 0.75)
-            self.assertNotIn("best_success_step", self.run.summary)
             writer.train.add_scalar("train/loss", 1.0, step=11)
             writer.commit()
             writer.train.add_scalar("train/loss", 0.9, step=13)
@@ -97,38 +89,10 @@ class WandbResumeTest(unittest.TestCase):
         )
         self.assertEqual(self.run.logged, [{"global_step": 13, "train/loss": 0.9}])
 
-    def test_pending_rollout_row_restored_and_completed_once(self):
-        """A pre-rollout pending row joins the resumed rollout metrics and is committed once."""
-        self.api.return_value.run.return_value = FakeRemoteRun(rows=[{"global_step": 9}])
-        pending = {"global_step": 10, "train/loss": 1.25, "train/grad_norm": 0.5}
-        state = self.resume_state(rollout_pending=True, pending_metrics=pending)
-        with wandb_writer(
-            config=self.config,
-            run_id="resume-id",
-            tensorboard=None,
-            resume_state=state,
-        ) as writer:
-            self.assertEqual(writer.pending, pending)
-            writer.val.add_scalar("rollout/overall/success_rate", 0.8, step=10)
-            writer.commit()
-            writer.commit()
-        self.assertEqual(
-            self.run.logged,
-            [{
-                "global_step": 10,
-                "train/loss": 1.25,
-                "train/grad_norm": 0.5,
-                "rollout/overall/success_rate": 0.8,
-            }],
-        )
-        self.assertEqual(self.run.summary, {"best_success_step": 10})
-        self.assertEqual(writer.best_success, 0.8)
-
     def test_resume_recovers_uncommitted_checkpoint_row(self):
         """Publish a checkpoint row missing from cloud history, but only once."""
         self.api.return_value.run.return_value = FakeRemoteRun(rows=[{"global_step": 7}])
         state = self.resume_state(
-            rollout_pending=False,
             pending_metrics={"global_step": 10, "train/loss": 3.0},
         )
         with wandb_writer(
@@ -143,17 +107,17 @@ class WandbResumeTest(unittest.TestCase):
             writer.commit()
             writer.train.add_scalar("train/loss", 1.0, step=11)
             writer.commit()
-        self.assertEqual(self.run.logged, [state["pending_metrics"], {"global_step": 11, "train/loss": 1.0}])
+        self.assertEqual(
+            self.run.logged,
+            [state["pending_metrics"], {"global_step": 11, "train/loss": 1.0}],
+        )
 
     def test_resume_with_empty_cloud_history_and_pending_row(self):
         """A pending checkpoint row is allowed when cloud history has no global steps yet."""
         self.api.return_value.run.return_value = FakeRemoteRun(rows=[])
         state = self.resume_state(
             global_step=4,
-            rollout_pending=True,
             pending_metrics={"global_step": 4, "train/loss": 2.5},
-            best_success_rate=None,
-            best_success_step=None,
         )
         with wandb_writer(
             config=self.config,
@@ -161,41 +125,10 @@ class WandbResumeTest(unittest.TestCase):
             tensorboard=None,
             resume_state=state,
         ) as writer:
-            self.assertIsNone(writer.best_success)
-            self.assertEqual(self.run.summary, {})
-            writer.val.add_scalar("rollout/overall/success_rate", 0.25, step=4)
             writer.commit()
         self.assertEqual(
             self.run.logged,
-            [{"global_step": 4, "train/loss": 2.5, "rollout/overall/success_rate": 0.25}],
-        )
-        self.assertEqual(self.run.summary, {"best_success_step": 4})
-
-    def test_restored_best_score_keeps_first_best_step(self):
-        """Lower resumed scores do not replace the saved best; a new best updates summary."""
-        self.api.return_value.run.return_value = FakeRemoteRun(rows=[{"global_step": 8}])
-        state = self.resume_state(
-            global_step=8,
-            best_success_rate=0.75,
-            best_success_step=8,
-        )
-        with wandb_writer(
-            config=self.config,
-            run_id="resume-id",
-            tensorboard=None,
-            resume_state=state,
-        ) as writer:
-            writer.val.add_scalar("rollout/overall/success_rate", 0.5, step=9)
-            writer.commit()
-            self.assertEqual(writer.best_success, 0.75)
-            self.assertEqual(self.run.summary, {"best_success_step": 8})
-            writer.val.add_scalar("rollout/overall/success_rate", 1.0, step=10)
-            writer.commit()
-        self.assertEqual(writer.best_success, 1.0)
-        self.assertEqual(self.run.summary, {"best_success_step": 10})
-        self.assertEqual(
-            [row["global_step"] for row in self.run.logged],
-            [9, 10],
+            [{"global_step": 4, "train/loss": 2.5}],
         )
 
     def test_resume_rejects_missing_state_keys(self):
@@ -206,7 +139,15 @@ class WandbResumeTest(unittest.TestCase):
                 config=self.config,
                 run_id="resume-id",
                 tensorboard=None,
-                resume_state={"rollout_pending": False},
+                resume_state={"pending_metrics": {}},
+            ):
+                pass
+        with self.assertRaisesRegex(ValueError, "pending_metrics"):
+            with wandb_writer(
+                config=self.config,
+                run_id="resume-id",
+                tensorboard=None,
+                resume_state={"global_step": 1},
             ):
                 pass
 

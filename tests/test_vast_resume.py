@@ -87,7 +87,7 @@ class ResumePreparationTest(unittest.TestCase):
         self.config = {
             "num_steps": 100,
             "validation": {"enabled": True},
-            "checkpoint": {"save_best": True},
+            "checkpoint": {"enabled": True},
         }
         self.iteration = self.root / "runs/train/iteration"
         self.iteration.mkdir(parents=True)
@@ -95,20 +95,16 @@ class ResumePreparationTest(unittest.TestCase):
 
     def _state(self, **changes):
         state = {
-            "format_version": 13,
+            "format_version": 14,
             "run_id": self.run_id,
             "global_step": 40,
             "config": self.config,
-            "rollout_pending": False,
-            "best_val_loss": float("inf"),
-            "best_success_rate": None,
-            "best_success_step": None,
         }
         state.update(changes)
         return state
 
-    def test_prepare_downloads_private_and_preserves_s3_best_files(self):
-        state = self._state(best_val_loss=0.4, best_success_rate=0.5, best_success_step=20)
+    def test_prepare_downloads_private_latest_checkpoint_only(self):
+        state = self._state()
         with mock.patch.object(workflow, "read_training_checkpoint", return_value=state):
             resume = workflow.prepare_resume(
                 journal=self.journal, directory=self.iteration, config=self.config,
@@ -118,7 +114,8 @@ class ResumePreparationTest(unittest.TestCase):
         self.assertEqual(local.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.iteration.joinpath("resume").stat().st_mode & 0o777, 0o700)
         self.assertEqual(resume["sha256"], workflow_common.digest(local))
-        self.assertEqual(resume["required_best_files"], ["best_validation.pt", "best.pt"])
+        self.assertEqual(resume["global_step"], 40)
+        self.assertNotIn("rollout_pending", resume)
         commands = [call[0] for call in self.journal.calls]
         self.assertEqual(commands[0][:5], [
             "aws", "s3", "cp", f"s3://{workflow.BUCKET}/{workflow.CHECKPOINT_BASE}/{self.run_id}/latest.pt",
@@ -129,56 +126,17 @@ class ResumePreparationTest(unittest.TestCase):
             command[:4] == ["aws", "s3", "cp"] and "s3://" in command[-1]
             for command in commands
         ))
-        head_keys = [
-            command[command.index("--key") + 1]
-            for command in commands if command[:3] == ["aws", "s3api", "head-object"]
-        ]
-        self.assertEqual(head_keys, [
-            f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best_validation.pt",
-            f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best.pt",
-        ])
-
-    def test_disabled_validation_does_not_require_validation_checkpoint(self):
-        """Offline loss must not require best_validation.pt when validation is off."""
-        config = {
-            **self.config,
-            "validation": {"enabled": False, "fraction": 0.1, "every_n_steps": 200},
-        }
-        state = self._state(
-            config=config,
-            best_val_loss=0.4,
-            best_success_rate=0.5,
-            best_success_step=20,
-        )
-        with mock.patch.object(workflow, "read_training_checkpoint", return_value=state):
-            resume = workflow.prepare_resume(
-                journal=self.journal, directory=self.iteration, config=config,
-                run_id=self.run_id, root=self.root / "runs")
-        self.assertEqual(resume["required_best_files"], ["best.pt"])
-        head_keys = [
-            call[0][call[0].index("--key") + 1]
-            for call in self.journal.calls
-            if call[0][:3] == ["aws", "s3api", "head-object"]
-        ]
-        self.assertEqual(head_keys, [
-            f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best.pt",
-        ])
-
-    def test_missing_required_best_file_blocks(self):
-        state = self._state(best_val_loss=float("inf"), best_success_rate=0.0, best_success_step=10)
-        journal = FakeJournal(directory=self.iteration, missing_best={"best.pt"})
-        with mock.patch.object(workflow, "read_training_checkpoint", return_value=state), \
-                self.assertRaisesRegex(workflow_common.Blocked, "best.pt"):
-            workflow.prepare_resume(
-                journal=journal, directory=self.iteration, config=self.config,
-                run_id=self.run_id, root=self.root / "runs")
+        self.assertFalse(any(
+            command[:3] == ["aws", "s3api", "head-object"]
+            for command in commands
+        ))
 
     def test_checkpoint_identity_config_and_completion_are_rejected(self):
         cases = (
             (self._state(run_id="other"), "run_id"),
-            (self._state(config={"num_steps": 100, "checkpoint": {"save_best": False}}), "config"),
+            (self._state(config={"num_steps": 100, "checkpoint": {"enabled": False}}), "config"),
             (self._state(global_step=100), "completed"),
-            (self._state(completed=True, rollout_pending=False), "completed"),
+            (self._state(completed=True), "completed"),
         )
         for state, message in cases:
             with self.subTest(message=message), \
@@ -187,15 +145,6 @@ class ResumePreparationTest(unittest.TestCase):
                 workflow.prepare_resume(
                     journal=FakeJournal(directory=self.iteration), directory=self.iteration,
                     config=self.config, run_id=self.run_id, root=self.root / "runs")
-
-    def test_completed_checkpoint_with_pending_rollout_is_allowed(self):
-        state = self._state(global_step=100, completed=True, rollout_pending=True)
-        with mock.patch.object(workflow, "read_training_checkpoint", return_value=state):
-            resume = workflow.prepare_resume(
-                journal=self.journal, directory=self.iteration, config=self.config,
-                run_id=self.run_id, root=self.root / "runs")
-        self.assertTrue(resume["rollout_pending"])
-        self.assertEqual(resume["global_step"], 100)
 
     def test_concurrent_or_unresolved_writer_blocks_before_download(self):
         old = self.root / "runs/train/old"
@@ -282,7 +231,7 @@ class ResumeWorkflowTest(unittest.TestCase):
             config = root / "train.yaml"
             config.write_text((PROJECT / "configs/vast-train.yaml").read_text())
             resume = {"run_id": "run-1", "checkpoint": "resume/latest.pt",
-                      "sha256": "b" * 64, "global_step": 10, "rollout_pending": False}
+                      "sha256": "b" * 64, "global_step": 10}
             seen = []
 
             def fake_provision(*, journal, state, directory, commit, save, branch):
@@ -344,7 +293,6 @@ class ResumeUploadTest(unittest.TestCase):
             "checkpoint": "resume/latest.pt",
             "sha256": self.sha,
             "global_step": 12,
-            "rollout_pending": False,
         }
 
     def test_upload_uses_private_control_path_and_verifies_checksum(self):
@@ -438,7 +386,7 @@ class ResumeUploadTest(unittest.TestCase):
         self.assertEqual(values["RESUME_RUN_ID"], "run-1")
         self.assertEqual(values["RESUME_SHA256"], resume["sha256"])
         self.assertEqual(values["RESUME_GLOBAL_STEP"], "12")
-        self.assertEqual(values["RESUME_ROLLOUT_PENDING"], "no")
+        self.assertNotIn("RESUME_ROLLOUT_PENDING", values)
         self.assertEqual(state["resume"]["remote_path"], setup_run.REMOTE_RESUME_CHECKPOINT)
 
 

@@ -10,7 +10,6 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -26,7 +25,7 @@ from workflow_common import (
 )
 from provision import (
     check_no_live_resume_writer, cleanup_unlaunched, download_resume_checkpoint,
-    local_preflight, provision, require_s3_checkpoint_file, validate_resume_id,
+    local_preflight, provision, validate_resume_id,
 )
 from setup_run import handoff, launch, setup
 from supervisor import check_previous, start_supervisor
@@ -144,24 +143,8 @@ def validate_training_config(*, config_path: Path) -> dict:
     return config
 
 
-def required_resume_best_files(*, state: dict, config: dict) -> list[str]:
-    """Derive which S3 best checkpoints must already exist for a resumable state."""
-    if config.get("checkpoint", {}).get("save_best") is not True:
-        return []
-    required = []
-    best_val_loss = state.get("best_val_loss")
-    if (config["validation"]["enabled"]
-            and isinstance(best_val_loss, (int, float))
-            and not isinstance(best_val_loss, bool)
-            and math.isfinite(best_val_loss)):
-        required.append("best_validation.pt")
-    if state.get("best_success_rate") is not None or state.get("best_success_step") is not None:
-        required.append("best.pt")
-    return required
-
-
 def validate_resume_checkpoint(*, state: object, config: dict, run_id: str) -> dict:
-    """Reject checkpoints from another run/config or already completed without pending rollout."""
+    """Reject checkpoints from another run/config or an already completed run."""
     if not isinstance(state, dict):
         raise Blocked("Resume checkpoint payload is not a mapping")
     if state.get("run_id") != run_id:
@@ -177,10 +160,8 @@ def validate_resume_checkpoint(*, state: object, config: dict, run_id: str) -> d
         completed = (
             type(global_step) is int and type(num_steps) is int and global_step >= num_steps
         )
-    if completed and state.get("rollout_pending") is not True:
-        raise Blocked(
-            "Resume checkpoint is from a completed run without a pending rollout; refusing to resume"
-        )
+    if completed:
+        raise Blocked("Resume checkpoint is from a completed run; refusing to resume")
     return state
 
 
@@ -202,18 +183,12 @@ def prepare_resume(
     except Exception as error:
         raise Blocked(f"Invalid resume checkpoint latest.pt: {error}") from error
     validate_resume_checkpoint(state=state, config=config, run_id=run_id)
-    required_best = required_resume_best_files(state=state, config=config)
-    # Inspect best objects read-only so existing S3 best checkpoints are preserved.
-    for name in required_best:
-        require_s3_checkpoint_file(journal=journal, run_id=run_id, name=name)
     return {
         "run_id": run_id,
         "s3_uri": f"s3://{BUCKET}/{CHECKPOINT_BASE}/{run_id}/latest.pt",
         "checkpoint": f"resume/{local_path.name}",
         "sha256": digest(local_path),
         "global_step": state.get("global_step"),
-        "rollout_pending": state.get("rollout_pending") is True,
-        "required_best_files": required_best,
     }
 
 

@@ -54,7 +54,6 @@ def make_settings(**overrides):
             "enabled": True,
             "save_dir": "outputs/checkpoints",
             "save_every_n_steps": 1,
-            "save_best": True,
         },
         "log_every_n_steps": 1,
         "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
@@ -193,6 +192,11 @@ class ConfigTests(unittest.TestCase):
             self.load_mapping(settings)
 
         settings = make_settings()
+        settings["checkpoint"]["save_best"] = True
+        with self.assertRaisesRegex(ValueError, "save_best"):
+            self.load_mapping(settings)
+
+        settings = make_settings()
         settings["rollout"]["num_episodes"] = 10
         with self.assertRaisesRegex(ValueError, "num_episodes"):
             self.load_mapping(settings)
@@ -271,7 +275,7 @@ class ConfigTests(unittest.TestCase):
                 self.load_settings(**{key: value})
 
         for key, value in [
-            ("enabled", 1), ("save_best", None), ("save_every_n_steps", 0),
+            ("enabled", 1), ("save_every_n_steps", 0),
             ("save_every_n_steps", True), ("save_dir", ""),
         ]:
             checkpoint = {**make_settings()["checkpoint"], key: value}

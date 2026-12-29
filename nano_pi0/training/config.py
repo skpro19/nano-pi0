@@ -31,7 +31,7 @@ TOP_LEVEL_KEYS = (
     "tensorboard",
     "wandb",
 )
-CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps", "save_best")
+CHECKPOINT_KEYS = ("enabled", "save_dir", "save_every_n_steps")
 DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
@@ -215,9 +215,8 @@ def validate_config(config):
         raise ValueError("rollout.seed must be an integer")
 
     checkpoint = config["checkpoint"]
-    for key in ("enabled", "save_best"):
-        if not isinstance(checkpoint[key], bool):
-            raise ValueError(f"checkpoint.{key} must be a boolean")
+    if not isinstance(checkpoint["enabled"], bool):
+        raise ValueError("checkpoint.enabled must be a boolean")
     if not isinstance(checkpoint["save_dir"], str) or not checkpoint["save_dir"].strip():
         raise ValueError("checkpoint.save_dir must be a non-empty string")
     interval = checkpoint["save_every_n_steps"]

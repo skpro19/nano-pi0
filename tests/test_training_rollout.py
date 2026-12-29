@@ -187,46 +187,6 @@ class RolloutTests(unittest.TestCase):
         self.assertNotIn("demo_file", trials[0])
         self.assertTrue(model.training)
 
-    def test_finish_rollout_passes_config_task_files_without_val_loader(self):
-        """Training evaluation derives demo paths from config even on resume recovery."""
-        from scripts import train as train_script
-
-        run = SimpleNamespace(
-            global_step=4,
-            model=object(),
-            normalizer=object(),
-            settings={"enabled": False},
-            config={
-                "dataset": {"root": "datasets/libero_spatial", "tasks": ["pick"]},
-                "rollout": {"trials_per_task": 2},
-            },
-        )
-        task_files = {"pick": Path("pick_demo.hdf5")}
-        with (
-            patch.object(train_script, "dataset_paths", return_value=task_files) as paths,
-            patch.object(
-                train_script,
-                "evaluate_rollouts",
-                return_value=[{"task": "pick", "success": True}],
-            ) as evaluate,
-        ):
-            train_script._finish_rollout(
-                run=run,
-                device="cpu",
-                writer=None,
-                tracking=None,
-                train_loss=1.0,
-                val_loss=None,
-            )
-        paths.assert_called_once_with(run.config["dataset"])
-        evaluate.assert_called_once_with(
-            model=run.model,
-            normalizer=run.normalizer,
-            device="cpu",
-            task_files=task_files,
-            settings=run.config["rollout"],
-        )
-
     def test_summary_uses_unweighted_task_average(self):
         """Overall score is the mean of task rates, not pooled trial successes."""
         trials = [

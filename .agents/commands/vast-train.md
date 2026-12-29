@@ -24,10 +24,8 @@ Add `--resume <run_id>` only when the operator explicitly requests resuming an
 existing S3 run. Before any rental, the driver validates the safe run ID,
 downloads `s3://nano-pi0/checkpoints/<run_id>/latest.pt` into a private local
 iteration directory, validates it with the current training config, and refuses
-mismatched run/config or already completed checkpoints unless a rollout is
-pending. It also refuses a run with a concurrent or unresolved live writer,
-verifies any required `best.pt`/`best_validation.pt` objects exist without
-changing them, and uploads the validated checkpoint to
+mismatched run/config or already completed checkpoints. It also refuses a run
+with a concurrent or unresolved live writer and uploads the validated checkpoint to
 `/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256 verification before
 launch. The runner auto-detects that file. Resume is not available for
 evaluation or dataloader configs.

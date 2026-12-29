@@ -405,7 +405,6 @@ class FeatureCacheTests(unittest.TestCase):
                 "enabled": True,
                 "save_dir": str(self.root / "checkpoints"),
                 "save_every_n_steps": 1,
-                "save_best": False,
             },
             log_every_n_steps=1,
             tensorboard={"enabled": False, "log_dir": str(self.root / "logs")},
@@ -427,7 +426,7 @@ class FeatureCacheTests(unittest.TestCase):
             run_training(config=config, device=torch.device("cpu"))
         latest, = (self.root / "checkpoints").glob("*/latest.pt")
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 13)
+        self.assertEqual(state["format_version"], 14)
         self.assertEqual(state["feature_identity"], cache.identity)
         self.assertEqual(state["global_step"], 2)
 

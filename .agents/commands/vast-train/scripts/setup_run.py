@@ -369,7 +369,6 @@ def setup(
             "RESUME_S3_URI": resume.get("s3_uri", ""),
             "RESUME_SHA256": resume.get("sha256", ""),
             "RESUME_GLOBAL_STEP": "" if global_step is None else str(global_step),
-            "RESUME_ROLLOUT_PENDING": "yes" if resume.get("rollout_pending") is True else "no",
         })
     values["TB_ENABLED"] = "yes" if state["tensorboard_enabled"] else "no"
     values["TB_URL"] = f"http://localhost:{values['TB_PORT']}/" if state["tensorboard_enabled"] else "disabled"

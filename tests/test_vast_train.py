@@ -674,6 +674,7 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
         journal = mock.Mock()
         run = {"host": "h", "port": 22, "known_hosts": "/tmp/hosts"}
         config = {
+            "vlm": {"revision": "a" * 40},
             "vlm_feature_cache": {
                 "enabled": True,
                 "directory": "outputs/features",
@@ -687,7 +688,14 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
             config=config,
             log_path=Path("/tmp/setup.log"),
         )
-        call = journal.run.call_args
+        warmup, call = journal.run.call_args_list
+        self.assertTrue(warmup.kwargs["sensitive"])
+        self.assertIn("SmolVLM2Wrapper(revision=sys.argv[1])", warmup.kwargs["input_text"])
+        self.assertIn(config["vlm"]["revision"], warmup.kwargs["input_text"])
+        self.assertNotIn("HF_HUB_OFFLINE=1", warmup.kwargs["input_text"])
+        self.assertFalse(call.kwargs.get("sensitive", False))
+        self.assertNotIn("hf.env", call.kwargs["input_text"])
+        self.assertIn("HF_HUB_DISABLE_IMPLICIT_TOKEN=1", call.kwargs["input_text"])
         self.assertEqual(call.kwargs["timeout"], 7200)
         self.assertIn("scripts/extract_features.py", call.kwargs["input_text"])
         self.assertIn("scripts/verify_features.py", call.kwargs["input_text"])
@@ -702,6 +710,28 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
             log_path=Path("/tmp/setup.log"),
         )
         disabled.run.assert_not_called()
+
+    def test_feature_failure_logs_offline_error_but_not_download_output(self):
+        """Exercise real journal capture with local stand-ins for both SSH commands."""
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "setup.log"
+            commands = [
+                ["bash", "-c", "echo private-download-output >&2"],
+                ["bash", "-c", "echo 'ImportError: missing kernel' >&2; exit 1"],
+            ]
+            with mock.patch.object(setup_run, "ssh_args", side_effect=commands), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as console:
+                with self.assertRaisesRegex(workflow_common.Blocked, "Extract and verify"):
+                    setup_run.prepare_features(
+                        journal=workflow_common.Journal(directory=Path(temp)),
+                        run={},
+                        config={"vlm": {"revision": "a" * 40},
+                                "vlm_feature_cache": {"enabled": True, "directory": "outputs/features"}},
+                        log_path=log,
+                    )
+            for output in (log.read_text(), console.getvalue()):
+                self.assertIn("ImportError: missing kernel", output)
+                self.assertNotIn("private-download-output", output)
 
     def test_setup_rejects_modified_snapshot_digest(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -190,16 +190,36 @@ def prepare_features(*, journal: Journal, run: dict, config: dict, log_path: Pat
     if not config.get("vlm_feature_cache", {}).get("enabled", False):
         return
     directory = config["vlm_feature_cache"]["directory"]
+    # The model snapshot excludes the separate FlashAttention kernel selected by Transformers.
+    warmup = (
+        "set -euo pipefail\n"
+        "cd /workspace/nano-pi0\n"
+        "source .vast-train/hf.env\n"
+        "export HF_TOKEN\n"
+        "/root/.local/bin/uv run --locked python -c "
+        "'import sys; from nano_pi0.vlm import SmolVLM2Wrapper; "
+        "SmolVLM2Wrapper(revision=sys.argv[1])' "
+        f"{shlex.quote(config['vlm']['revision'])}\n"
+    )
+    journal.run(
+        args=ssh_args(run=run, command="bash -s"),
+        input_text=warmup,
+        timeout=1800,
+        log_path=log_path,
+        sensitive=True,
+        description="Prefetch pinned SmolVLM2 runtime and FlashAttention kernel",
+    )
+
+    # Start a fresh, unauthenticated offline process so tracebacks can go to setup.log.
     script = (
         "set -euo pipefail\n"
         "cd /workspace/nano-pi0\n"
-        "set -a\n"
-        "source .vast-train/hf.env\n"
-        "set +a\n"
-        "export HF_TOKEN\n"
-        "export HF_HUB_OFFLINE=1\n"
+        "unset HF_TOKEN HUGGING_FACE_HUB_TOKEN\n"
+        "export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1\n"
+        "echo 'Extracting frozen-VLM features'\n"
         "/root/.local/bin/uv run --locked python scripts/extract_features.py "
         "--config /workspace/nano-pi0/.vast-train/train-config.yaml\n"
+        "echo 'Verifying frozen-VLM features'\n"
         "/root/.local/bin/uv run --locked python scripts/verify_features.py "
         "--config /workspace/nano-pi0/.vast-train/train-config.yaml\n"
     )
@@ -208,8 +228,7 @@ def prepare_features(*, journal: Journal, run: dict, config: dict, log_path: Pat
         input_text=script,
         timeout=7200,
         log_path=log_path,
-        sensitive=True,
-        description=f"Extract and verify frozen-VLM feature cache at {directory}",
+        description=f"Extract and verify frozen-VLM feature cache at {directory}; log: {log_path}",
     )
 
 

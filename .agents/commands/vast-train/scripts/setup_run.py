@@ -454,7 +454,7 @@ def ensure_forwarding(*, journal: Journal, state: dict) -> None:
                         description=f"Start local session {session}")
 
 
-def ensure_watcher(*, journal: Journal, state: dict) -> subprocess.Popen:
+def ensure_watcher(*, journal: Journal, state: dict, retained: str | None = None) -> subprocess.Popen:
     """Require a fresh, live, lock-owning watcher before recording launch intent."""
     run_dir = Path(state["run"]["run_dir"])
     if not (run_dir / "setup.env").is_file() or digest(run_dir / "setup.env") != state.get("setup_sha256"):
@@ -464,13 +464,21 @@ def ensure_watcher(*, journal: Journal, state: dict) -> subprocess.Popen:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Blocked("Watcher lock already held; refusing a duplicate launch") from error
-        initialized = run_dir / "watcher.initialized"
-        initialized.unlink(missing_ok=True)
-        if (run_dir / "report.txt").exists():
-            raise Blocked("Watcher already produced a report; refusing restart")
         script = run_dir / "watcher.sh"
         if not script.is_file() or digest(script) != state.get("watcher_sha256"):
             raise Blocked("Saved watcher snapshot is missing/modified; refusing replacement")
+        report = run_dir / "report.txt"
+        if retained is not None:
+            # Preserve the original refusal before the recovered watcher writes its report.
+            if (os.environ.get("DESTROY_ON_BACKUP_FAILURE") != "yes" or report.is_symlink()
+                    or report.read_text() != retained):
+                raise Blocked("Retained watcher report or authorization changed")
+            with (run_dir / f"report-retained-{time.time_ns()}.txt").open("x") as archive:
+                archive.write(retained)
+        elif report.exists() or report.is_symlink():
+            raise Blocked("Watcher already produced a report; refusing restart")
+        initialized = run_dir / "watcher.initialized"
+        initialized.unlink(missing_ok=True)
     with (run_dir / "watcher.out").open("a") as output:
         process = subprocess.Popen(["bash", str(script), str(run_dir)], cwd=REPO,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=output,

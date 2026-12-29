@@ -36,6 +36,13 @@ require(hashlib.sha256(Path('.vast-train/train-config.yaml').read_bytes()).hexdi
 if run_name:
     require((state / 'run-name').read_text().strip() == run_name)
 
+if action == 'recover-retained':
+    require((state / 'completed').read_text().strip() == 'succeeded 0')
+    require(not (state / 'failed').exists())
+    require(subprocess.run(['tmux', 'has-session', '-t', '=train'], capture_output=True).returncode == 1)
+    print('completed')
+    raise SystemExit(0)
+
 if any((state / marker).exists() for marker in ('completed', 'failed')):
     require(action == 'recover')
     print('terminal')
@@ -145,8 +152,6 @@ def validate_run(*, directory: Path, state: dict, journal: Journal) -> tuple[dic
             or run['known_hosts'] != str(root / 'known_hosts') or root.is_symlink()
             or not (root / 'known_hosts').stat().st_size):
         raise Blocked('Recorded rental or SSH identity is inconsistent')
-    if (root / 'report.txt').exists():
-        raise Blocked('Watcher already reported; inspect report.txt before manual recovery')
     if (digest(root / 'setup.env') != state['setup_sha256']
             or digest(root / 'watcher.sh') != state['watcher_sha256']):
         raise Blocked('Watcher snapshots modified; refusing control')
@@ -171,6 +176,27 @@ def validate_run(*, directory: Path, state: dict, journal: Journal) -> tuple[dic
     return run, manifest
 
 
+def retained_report(*, path: Path, run: dict, commit: str) -> str:
+    """Authorize only a matching watcher report that explicitly retained the rental."""
+    if os.environ.get('DESTROY_ON_BACKUP_FAILURE') != 'yes' or path.is_symlink():
+        raise Blocked('Watcher already reported; retained cleanup requires explicit authorization')
+    expected = {
+        'instance_id': str(run['instance_id']),
+        'instance_label': run['label'],
+        'pinned_commit': commit,
+        'outcome': 'success',
+        'destroy_on_backup_failure': 'no',
+        'final_cleanup_status': 'refused_verification_failed',
+    }
+    text = path.read_text()
+    lines = text.splitlines()
+    for key, value in expected.items():
+        matches = [line for line in lines if line.startswith(f'{key}:')]
+        if matches != [f'{key}: {value}']:
+            raise Blocked('Watcher report does not confirm this retained rental')
+    return text
+
+
 def control(*, action: str, directory: Path, state: dict, journal: Journal) -> None:
     """Mutations require the caller's driver lock; status never contacts a provider."""
     if action == 'status':
@@ -186,11 +212,18 @@ def control(*, action: str, directory: Path, state: dict, journal: Journal) -> N
     watcher = watcher_status(directory=Path(run['run_dir']), identity=identity)
     if watcher == 'unknown':
         raise Blocked('Cannot prove watcher lock ownership')
+    report = Path(run['run_dir']) / 'report.txt'
+    retained = None
+    if report.exists():
+        if action != 'recover' or watcher != 'missing':
+            raise Blocked('Watcher already reported; refusing duplicate control')
+        retained = retained_report(path=report, run=run, commit=manifest['git_commit'])
     if action == 'stop' and watcher != 'live':
         raise Blocked('No live watcher; recover it before requesting stop')
     command = 'cd /workspace/nano-pi0 && ' + shlex.join([
         'flock', '-w', '10', '.vast-train/state/launch.lock', '.venv/bin/python', '-I', '-',
-        action, manifest['git_commit'], manifest['config_sha256'], state.get('remote_run_name', '')])
+        'recover-retained' if retained is not None else action,
+        manifest['git_commit'], manifest['config_sha256'], state.get('remote_run_name') or ''])
     journal.event(kind=f'{action}_requested', instance_id=identity)
     result = journal.run(args=ssh_args(run=run, command=command), input_text=REMOTE_CONTROL,
                          timeout=45, sensitive=True)
@@ -200,13 +233,16 @@ def control(*, action: str, directory: Path, state: dict, journal: Journal) -> N
         journal.event(kind='training_interruption_sent', instance_id=identity)
         print('Sent TERM to the verified runner. Only the watcher may perform terminal cleanup.')
         return
-    if result.stdout.strip() not in {'running', 'terminal', 'unstarted'}:
+    if retained is not None:
+        if result.stdout.strip() != 'completed':
+            raise Blocked('Retained rental no longer has a confirmed completion marker')
+    elif result.stdout.strip() not in {'running', 'terminal', 'unstarted'}:
         raise Blocked('Remote run not confirmed; refusing watcher recovery')
     if watcher == 'live':
         journal.event(kind='watcher_already_live', instance_id=identity)
         print(f'Watcher already live; remote state: {result.stdout.strip()}')
         return
-    # Rechecks snapshot hashes, report absence and lock; never relaunch services.
-    ensure_watcher(journal=journal, state=state)
+    # The restored watcher independently probes the terminal marker before cleanup.
+    ensure_watcher(journal=journal, state=state, retained=retained)
     journal.event(kind='watcher_recovered', instance_id=identity)
     print('Watcher restored; no training or backup sessions were launched.')

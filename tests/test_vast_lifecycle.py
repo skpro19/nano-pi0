@@ -197,6 +197,52 @@ esac
         self.assertEqual(journal.run.call_count, 1)
         self.assertEqual(journal.run.call_args.kwargs['args'], ['ssh'])
 
+    def test_retained_recovery_requires_override_identity_and_terminal_marker(self):
+        """Only restore the watcher after a matching refusal and fresh terminal proof."""
+        run = {'instance_id': 42, 'label': 'test-run', 'run_dir': str(self.directory)}
+        manifest = {'git_commit': 'a' * 40, 'config_sha256': 'b' * 64}
+        report = self.directory / 'report.txt'
+        text = (
+            'instance_id: 42\ninstance_label: test-run\noutcome: success\n'
+            f"pinned_commit: {manifest['git_commit']}\n"
+            'destroy_on_backup_failure: no\nfinal_cleanup_status: refused_verification_failed\n'
+        )
+        report.write_text(text)
+        journal = mock.Mock()
+        with (
+            mock.patch.object(training_control, 'validate_run', return_value=(run, manifest)),
+            mock.patch.object(training_control, 'watcher_status', return_value='missing') as watcher,
+            mock.patch.object(training_control, 'ssh_args', return_value=['ssh']),
+            mock.patch.object(training_control, 'ensure_watcher') as start,
+            mock.patch.dict(os.environ, DESTROY_ON_BACKUP_FAILURE='no'),
+        ):
+            def recover():
+                training_control.control(action='recover', directory=self.directory,
+                                         state=self.state, journal=journal)
+
+            with self.assertRaisesRegex(Blocked, 'explicit authorization'):
+                recover()
+            os.environ['DESTROY_ON_BACKUP_FAILURE'] = 'yes'
+            for invalid in (text.replace('42', '43'), text + 'instance_id: 42\n',
+                            text.replace('refused_verification_failed', 'destroyed_and_verified')):
+                report.write_text(invalid)
+                with self.assertRaisesRegex(Blocked, 'does not confirm'):
+                    recover()
+            report.write_text(text)
+            watcher.return_value = 'live'
+            with self.assertRaisesRegex(Blocked, 'duplicate'):
+                recover()
+            journal.run.assert_not_called()
+            watcher.return_value = 'missing'
+            for status in ('running', 'terminal', 'unstarted'):
+                journal.run.return_value.stdout = status + '\n'
+                with self.assertRaisesRegex(Blocked, 'completion marker'):
+                    recover()
+            start.assert_not_called()
+            journal.run.return_value.stdout = 'completed\n'
+            recover()
+            start.assert_called_once_with(journal=journal, state=self.state, retained=text)
+
     def test_three_failed_attempts_do_not_create_another(self):
         with mock.patch.object(provision, 'search_offers') as search, self.assertRaisesRegex(Blocked, 'three'):
             provision.provision(journal=self.journal, state={'attempts': [{}] * 3}, directory=self.directory,

@@ -11,14 +11,19 @@ from scripts.benchmark_rollouts import CONFIG, train
 
 class BenchmarkTest(unittest.TestCase):
     def test_schedule(self):
-        """Only shorten the production run and switch to local benchmark logging."""
+        """Keep the locked workload apart from production step count and logging."""
+        config = train.load_config(path=CONFIG)
         expected = train.load_config(path=CONFIG.with_name("vast-train.yaml"))
         expected["num_steps"] = 800
         expected["tensorboard"]["enabled"] = True
         expected["wandb"]["enabled"] = False
-        self.assertEqual(train.load_config(path=CONFIG), expected)
+        expected["validation"]["enabled"] = True
+        # benchmark-dataloader.yaml pins this file's exact bytes, including max_env_steps.
+        expected["rollout"]["max_env_steps"] = 300
+        self.assertEqual(config, expected)
+        self.assertTrue(config["validation"]["enabled"])
         for key in ("validation", "rollout"):
-            self.assertEqual(expected[key]["every_n_steps"], 200)
+            self.assertEqual(config[key]["every_n_steps"], 200)
 
     def test_measurements(self):
         """Exercise two complete intervals and check nested timing and restoration."""
@@ -26,14 +31,20 @@ class BenchmarkTest(unittest.TestCase):
             def save_step(self, **kwargs):
                 pass
 
+        restored = []
+
+        def restore_state(*, wrapper, state):
+            restored.append((wrapper, state))
+            return "observation"
+
         @contextmanager
         def episode():
-            rollout.resolve_model_assets()
+            observation = rollout._restore_benchmark_state(wrapper="wrapper", state="state")
             sim = SimpleNamespace(render=lambda: None)
-            yield SimpleNamespace(sim=sim, step=lambda: sim.render()), None, None
+            yield SimpleNamespace(sim=sim, step=lambda: sim.render()), None, observation
 
         def evaluate():
-            with rollout.open_episode() as (env, _, _):
+            with rollout.open_benchmark_episode() as (env, _, _):
                 rollout.prepare_inputs()
                 rollout.predict_action_chunk()
                 env.step()
@@ -42,7 +53,8 @@ class BenchmarkTest(unittest.TestCase):
         module = SimpleNamespace(tensorboard_writer=lambda **kw: nullcontext(), validate=lambda: 1,
                                  CheckpointRun=Run, evaluate_rollouts=evaluate)
         profile = Baseline(synchronize=lambda: None, interval=200)
-        with patch.multiple(rollout, open_episode=episode, resolve_model_assets=lambda: None,
+        with patch.multiple(rollout, create=True, open_benchmark_episode=episode,
+                            _restore_benchmark_state=restore_state,
                             prepare_inputs=lambda: None, predict_action_chunk=lambda: None):
             with profile.instrument(module), module.tensorboard_writer(run_id="test"):
                 for step in (200, 400):
@@ -50,8 +62,9 @@ class BenchmarkTest(unittest.TestCase):
                     Run().save_step(step=step, success_rate=None)
                     self.assertTrue(module.evaluate_rollouts()[0]["success"])
                     Run().save_step(step=step, success_rate=1.0)
-            self.assertIs(rollout.open_episode, episode)
+            self.assertIs(rollout.open_benchmark_episode, episode)
         self.assertIs(module.evaluate_rollouts, evaluate)
+        self.assertEqual(restored, [("wrapper", "state"), ("wrapper", "state")])
         summary = profile.summary(steps=400, trials_per_round=1)
         self.assertEqual([row["warmup"] for row in summary], [True, False])
         self.assertEqual(summary[1]["env_steps"], 1)

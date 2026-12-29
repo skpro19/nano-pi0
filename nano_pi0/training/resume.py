@@ -1,4 +1,4 @@
-"""Validate v10 training checkpoints and restore stochastic state after setup."""
+"""Validate training checkpoints and restore stochastic state after setup."""
 
 from pathlib import Path
 import math

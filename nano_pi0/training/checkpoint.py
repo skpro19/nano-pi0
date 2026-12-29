@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 10 adds resumable optimizer, RNG, metric and pending-rollout state.
-FORMAT_VERSION = 10
+# Version 11 allows rollouts without offline validation; v10 added resumable run state.
+FORMAT_VERSION = 11
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",

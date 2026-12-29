@@ -86,6 +86,7 @@ class ResumePreparationTest(unittest.TestCase):
         self.run_id = "2026-12-27_20-54-16-960797"
         self.config = {
             "num_steps": 100,
+            "validation": {"enabled": True},
             "checkpoint": {"save_best": True},
         }
         self.iteration = self.root / "runs/train/iteration"
@@ -94,7 +95,7 @@ class ResumePreparationTest(unittest.TestCase):
 
     def _state(self, **changes):
         state = {
-            "format_version": 10,
+            "format_version": 11,
             "run_id": self.run_id,
             "global_step": 40,
             "config": self.config,
@@ -134,6 +135,32 @@ class ResumePreparationTest(unittest.TestCase):
         ]
         self.assertEqual(head_keys, [
             f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best_validation.pt",
+            f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best.pt",
+        ])
+
+    def test_disabled_validation_does_not_require_validation_checkpoint(self):
+        """Offline loss must not require best_validation.pt when validation is off."""
+        config = {
+            **self.config,
+            "validation": {"enabled": False, "fraction": 0.1, "every_n_steps": 200},
+        }
+        state = self._state(
+            config=config,
+            best_val_loss=0.4,
+            best_success_rate=0.5,
+            best_success_step=20,
+        )
+        with mock.patch.object(workflow, "read_training_checkpoint", return_value=state):
+            resume = workflow.prepare_resume(
+                journal=self.journal, directory=self.iteration, config=config,
+                run_id=self.run_id, root=self.root / "runs")
+        self.assertEqual(resume["required_best_files"], ["best.pt"])
+        head_keys = [
+            call[0][call[0].index("--key") + 1]
+            for call in self.journal.calls
+            if call[0][:3] == ["aws", "s3api", "head-object"]
+        ]
+        self.assertEqual(head_keys, [
             f"{workflow.CHECKPOINT_BASE}/{self.run_id}/best.pt",
         ])
 

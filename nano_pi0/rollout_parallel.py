@@ -9,7 +9,7 @@ import traceback
 import numpy as np
 import torch
 
-from nano_pi0.rollout import open_episode, prepare_inputs
+from nano_pi0.rollout import open_benchmark_episode, open_episode, prepare_inputs
 
 
 _TIMEOUT_SECONDS = 180
@@ -21,7 +21,17 @@ def _run_trial(*, connection, job, settings):
     max_env_steps = settings["max_env_steps"]
     random.seed(job["env_seed"])
     np.random.seed(job["env_seed"])
-    with open_episode(demo_file=job["demo_file"], episode_name=job["episode"]) as (env, instruction, obs):
+    if "state_index" in job:
+        episode = open_benchmark_episode(
+            demo_file=job["demo_file"],
+            state_index=job["state_index"],
+        )
+    else:
+        episode = open_episode(
+            demo_file=job["demo_file"],
+            episode_name=job["episode"],
+        )
+    with episode as (env, instruction, obs):
         steps = 0
         while steps < max_env_steps:
             instructions, cameras, states = prepare_inputs(obs=obs, instruction=instruction)
@@ -99,7 +109,10 @@ def _workers(count, settings):
 
 def _receive(*, connection, job):
     """Report hangs, simulator exceptions and unexpected process exits with trial identity."""
-    trial = f"{job['task']}/{job['episode']} repeat {job['repeat']}"
+    if "state_index" in job:
+        trial = f"{job['task']}/state_index {job['state_index']}"
+    else:
+        trial = f"{job['task']}/{job['episode']} repeat {job['repeat']}"
     if not connection.poll(_TIMEOUT_SECONDS):
         raise TimeoutError(f"Rollout worker timed out: {trial}")
     try:

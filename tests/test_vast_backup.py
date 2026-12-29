@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -401,6 +402,38 @@ fi
                 result = backup.verify(run_name='run', expected_step=42, proof={**proof, key: 'bad'})
                 self.assertTrue(result['checkpoints'].startswith('failed'), result)
             events.assert_not_called()
+
+    def test_disabled_validation_needs_no_validation_metrics(self):
+        """Offline validation disabled: training loss alone verifies TensorBoard."""
+        self.config.write_text(
+            self.config.read_text() + "validation:\n  enabled: false\n")
+        self.latest.write_bytes(b"checkpoint")
+        self.events.unlink()
+        from tensorboard.compat.proto import event_pb2, summary_pb2
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+        writer = EventFileWriter(str(self.events.parent))
+        writer.add_event(event_pb2.Event(
+            wall_time=1,
+            step=1,
+            summary=summary_pb2.Summary(value=[
+                summary_pb2.Summary.Value(tag="train/loss", simple_value=1.0)
+            ]),
+        ))
+        writer.flush()
+        writer.close()
+        event_file = next(self.events.parent.glob("*tfevents*"))
+
+        def copy_events(*args, **kwargs):
+            if "--recursive" in args:
+                shutil.copy2(event_file, Path(args[-1]) / event_file.name)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)), \
+                mock.patch.object(backup, "_aws", side_effect=copy_events):
+            result = backup.verify(run_name="run", expected_step=42, proof=self._proof())
+        self.assertTrue(result["checkpoints"].startswith("verified"), result)
+        self.assertIn("train/loss", result["tensorboard"])
+        self.assertNotIn("val", result["tensorboard"])
 
     def test_local_verification(self):
         """Reject a stale proof, corrupted stream or nonzero AWS exit after EOF."""

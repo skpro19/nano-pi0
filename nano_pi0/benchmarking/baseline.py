@@ -23,8 +23,8 @@ def timed(function, *, samples, synchronize=None):
 @contextmanager
 def observe_trials(*, trials, synchronize):
     """Instrument the real episode context without changing its seeds or actions."""
-    open_episode = rollout.open_episode
-    resolve_assets = rollout.resolve_model_assets
+    open_episode = rollout.open_benchmark_episode
+    restore_state = rollout._restore_benchmark_state
 
     @contextmanager
     def episode(**kwargs):
@@ -32,11 +32,11 @@ def observe_trials(*, trials, synchronize):
         row = {"start": start, "prepare_s": [], "inference_s": [], "step_s": [], "render_s": []}
 
         def restore(*args, **options):
-            # The asset lookup follows construction and begins recorded-state restoration.
+            # Environment construction precedes restoration and observation warmup.
             row["restore_start"] = perf_counter()
-            return resolve_assets(*args, **options)
+            return restore_state(*args, **options)
 
-        with patch.object(rollout, "resolve_model_assets", restore), open_episode(**kwargs) as live:
+        with patch.object(rollout, "_restore_benchmark_state", restore), open_episode(**kwargs) as live:
             ready = perf_counter()
             row["setup_s"] = row["restore_start"] - start
             row["restore_s"] = ready - row["restore_start"]
@@ -57,7 +57,7 @@ def observe_trials(*, trials, synchronize):
         row["close_s"] = perf_counter() - closing
         trials.append(row)
 
-    with patch.object(rollout, "open_episode", episode):
+    with patch.object(rollout, "open_benchmark_episode", episode):
         yield
 
 

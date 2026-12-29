@@ -14,7 +14,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from nano_pi0.nano_pi0 import NanoPi0
 from nano_pi0.training.checkpoint import CheckpointRun
-from nano_pi0.training.config import CONFIG_PATH, load_config
+from nano_pi0.training.config import CONFIG_PATH, dataset_paths, load_config
 from nano_pi0.training.data import build_data, prepare_train_iterator
 from nano_pi0.training.resume import read_training_checkpoint, restore_rng
 from nano_pi0.training.engine import train_step, validate
@@ -71,7 +71,8 @@ def run_training(*, config, device, resume=None):
     with (
         tensorboard_writer(
             settings=config["tensorboard"],
-            has_validation=val_loader is not None,
+            # Rollout metrics share the validation stream, even without offline loss.
+            has_validation=val_loader is not None or rollout["enabled"],
             run_id=run.run_id,
         ) as tensorboard,
         wandb_writer(config=config, run_id=run.run_id, tensorboard=tensorboard, resume_state=state) as tracking,
@@ -82,7 +83,7 @@ def run_training(*, config, device, resume=None):
             restore_rng(state["rng_state"])
             if run.rollout_pending:
                 _finish_rollout(
-                    run=run, device=device, val_loader=val_loader, writer=writer, tracking=tracking,
+                    run=run, device=device, writer=writer, tracking=tracking,
                     train_loss=state["train_loss"], val_loss=state["val_loss"],
                 )
             if tracking is not None:
@@ -160,7 +161,7 @@ def run_training(*, config, device, resume=None):
             # Rollout selection is independent of validation loss and periodic saves.
             if rollout_due:
                 _finish_rollout(
-                    run=run, device=device, val_loader=val_loader, writer=writer, tracking=tracking,
+                    run=run, device=device, writer=writer, tracking=tracking,
                     train_loss=train_loss, val_loss=val_loss,
                 )
             # Publish the checkpoint before sending this step's complete metric row.
@@ -174,17 +175,17 @@ def _finish_rollout(
     *,
     run,
     device,
-    val_loader,
     writer,
     tracking,
     train_loss,
     val_loss):
-    """Score a completed optimizer step, including an interrupted pre-rollout save."""
+    """Score a completed optimizer step from configured tasks, including resume recovery."""
     step = run.global_step
     started = perf_counter()
+    task_files = dataset_paths(run.config["dataset"])
     trials = evaluate_rollouts(
         model=run.model, normalizer=run.normalizer, device=device,
-        subset=val_loader.dataset, settings=run.config["rollout"],
+        task_files=task_files, settings=run.config["rollout"],
     )
     duration = perf_counter() - started
     summary = summarize_rollouts(trials=trials)

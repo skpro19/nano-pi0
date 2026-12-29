@@ -1,4 +1,4 @@
-"""Closed-loop evaluation on held-out LIBERO initial states."""
+"""Closed-loop evaluation on fixed LIBERO initial states."""
 
 from contextlib import contextmanager
 from fractions import Fraction
@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from nano_pi0.normalizer import Normalizer
+from nano_pi0.constants import BENCHMARK_STATES
 from nano_pi0.rollout_parallel import evaluate_parallel
 
 
@@ -34,52 +35,33 @@ def _trial_seed(*, base_seed: int, task: str, episode: str, repeat: int, stream:
     return int.from_bytes(hashlib.sha256(key.encode()).digest()[:4], "big")
 
 
-def _held_out_episodes(*, dataset, indices):
-    """Group distinct held-out demo names by task in configured task order."""
-    by_task = {}
-    for idx in indices:
-        task, episode = dataset.episode_key[idx]
-        episodes = by_task.setdefault(task, [])
-        if episode not in episodes:
-            episodes.append(episode)
-
-    missing = [task for task in dataset.task_files if task not in by_task]
-    if missing:
-        raise ValueError(f"Tasks without held-out episodes: {', '.join(missing)}")
-    return {task: by_task[task] for task in dataset.task_files}
-
-
-def _rollout_jobs(*, subset, settings):
-    """Build one seeded rollout job per configured trial in task order."""
-    episodes_by_task = _held_out_episodes(dataset=subset.dataset, indices=subset.indices)
+def _rollout_jobs(*, task_files, settings):
+    """Build one seeded job per fixed initial-state index in configured task order."""
+    count = settings["trials_per_task"]
+    if type(count) is not int or not 1 <= count <= BENCHMARK_STATES:
+        raise ValueError(f"Expected 1 to {BENCHMARK_STATES} official starts per task")
     jobs = []
-    for task, episodes in episodes_by_task.items():
-        demo_file = subset.dataset.task_files[task]
-        for trial_index in range(settings["trials_per_task"]):
-            # Cycle distinct starting states before repeating any of them.
-            episode = episodes[trial_index % len(episodes)]
-            repeat = trial_index // len(episodes)
-            env_seed = _trial_seed(
-                base_seed=settings["seed"],
-                task=task,
-                episode=episode,
-                repeat=0,
-                stream="env",
-            )
-            policy_seed = _trial_seed(
-                base_seed=settings["seed"],
-                task=task,
-                episode=episode,
-                repeat=repeat,
-                stream="policy",
-            )
+    for task, demo_file in task_files.items():
+        for state_index in range(count):
+            episode = f"init_{state_index}"
             jobs.append({
                 "task": task,
                 "demo_file": demo_file,
-                "episode": episode,
-                "repeat": repeat,
-                "env_seed": env_seed,
-                "policy_seed": policy_seed,
+                "state_index": state_index,
+                "env_seed": _trial_seed(
+                    base_seed=settings["seed"],
+                    task=task,
+                    episode=episode,
+                    repeat=0,
+                    stream="env",
+                ),
+                "policy_seed": _trial_seed(
+                    base_seed=settings["seed"],
+                    task=task,
+                    episode=episode,
+                    repeat=0,
+                    stream="policy",
+                ),
             })
     return jobs
 
@@ -101,9 +83,9 @@ def _strip_job_fields(*, trials):
     ]
 
 
-def evaluate_rollouts(*, model, normalizer, device, subset, settings):
+def evaluate_rollouts(*, model, normalizer, device, task_files, settings):
     """Run the configured trials in parallel simulator workers with batched inference."""
-    jobs = _rollout_jobs(subset=subset, settings=settings)
+    jobs = _rollout_jobs(task_files=task_files, settings=settings)
     with _evaluation_mode(model):
         trials = evaluate_parallel(
             policy=_policy(model=model, normalizer=normalizer, device=device),
@@ -115,19 +97,22 @@ def evaluate_rollouts(*, model, normalizer, device, subset, settings):
     return _strip_job_fields(trials=trials)
 
 
-def evaluate_rollouts_sequential(*, model, normalizer, device, subset, settings):
+def evaluate_rollouts_sequential(*, model, normalizer, device, task_files, settings):
     """Run the same jobs in-process for the instrumented baseline benchmark."""
-    jobs = _rollout_jobs(subset=subset, settings=settings)
+    jobs = _rollout_jobs(task_files=task_files, settings=settings)
     trials = []
     with _evaluation_mode(model):
-        from nano_pi0.rollout import open_episode, run_episode
+        from nano_pi0.rollout import open_benchmark_episode, run_episode
 
         policy = _policy(model=model, normalizer=normalizer, device=device)
         for job in jobs:
-            # Seed simulator restoration, then vary only policy noise on repeats.
+            # Seed simulator restoration before resetting policy sampling for this start.
             random.seed(job["env_seed"])
             np.random.seed(job["env_seed"])
-            with open_episode(demo_file=job["demo_file"], episode_name=job["episode"]) as (env, instruction, obs):
+            with open_benchmark_episode(
+                demo_file=job["demo_file"],
+                state_index=job["state_index"],
+            ) as (env, instruction, obs):
                 torch.manual_seed(job["policy_seed"])
                 success, steps, exit_reason = run_episode(
                     env=env,

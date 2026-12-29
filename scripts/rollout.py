@@ -14,10 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nano_pi0.inference import load_policy
 from nano_pi0.libero_demo import live_viewer
-from nano_pi0.rollout import DEFAULT_LIBERO_CHECKOUT, open_episode, run_episode
+from nano_pi0.rollout import DEFAULT_LIBERO_CHECKOUT, open_benchmark_episode, open_episode, run_episode
 from nano_pi0.training.checkpoint import read_checkpoint
-from nano_pi0.training.config import dataset_paths
-from nano_pi0.training.rollout import _trial_seed
+from nano_pi0.training.rollout import _rollout_jobs
 
 
 def parse_args(*, argv: list[str] | None = None):
@@ -26,71 +25,30 @@ def parse_args(*, argv: list[str] | None = None):
     parser.add_argument("--checkpoint", type=Path, required=True,
                         help="path to the trained checkpoint (use best.pt to evaluate the best rollout model)")
     parser.add_argument("--task",
-                        help="task name from the checkpoint config (default: the first configured task)")
+                        help="task name from the checkpoint config (default: the first configured task; selects one task in suite mode)")
     parser.add_argument("--demo-file", type=Path,
                         help="override the LIBERO task HDF5 file stored in the checkpoint config")
     parser.add_argument("--episode", default="demo_0", help="HDF5 episode name (default: demo_0)")
     parser.add_argument("--episodes-per-task", type=int,
-                        help="run this many held-out episodes for every configured task in randomized task order")
+                        help="run this many official benchmark episodes for every configured task")
     parser.add_argument("--seed", type=int,
-                        help="suite seed for task order and policy noise (default: checkpoint rollout seed)")
+                        help="suite seed for benchmark trial seeds (default: checkpoint rollout seed)")
     parser.add_argument("--execute-steps", type=int, default=10,
                         help="actions to execute per predicted chunk (default: 10)")
-    parser.add_argument("--max-steps", type=int, default=300,
-                        help="maximum simulator actions before timeout (default: 300)")
+    parser.add_argument("--max-steps", type=int, default=220,
+                        help="maximum policy steps before timeout (default: 220)")
     parser.add_argument("--viewer", action="store_true", help="open a live MuJoCo window")
     parser.add_argument("--libero-checkout", type=Path, default=DEFAULT_LIBERO_CHECKOUT)
     return parser.parse_args(argv)
 
 
-def build_suite_jobs(*, checkpoint_state, episodes_per_task, seed):
-    """Build a randomized multi-task schedule over the checkpoint's held-out episodes."""
-    if type(episodes_per_task) is not int or episodes_per_task < 1:
-        raise ValueError("episodes_per_task must be a positive integer")
-    if type(seed) is not int:
-        raise ValueError("seed must be an integer")
-    config = checkpoint_state["config"]
-    tasks = config["dataset"]["tasks"]
-    episodes_by_task = {}
-    for task, episode in checkpoint_state["episode_split"]["validation"]:
-        episodes = episodes_by_task.setdefault(task, [])
-        if episode not in episodes:
-            episodes.append(episode)
-
-    missing = [task for task in tasks if task not in episodes_by_task]
-    if missing:
-        raise ValueError(f"Tasks without held-out episodes: {', '.join(missing)}")
-
-    demo_files = dataset_paths(config["dataset"])
-    jobs = []
-    for task in tasks:
-        episodes = episodes_by_task[task]
-        for trial_index in range(episodes_per_task):
-            episode = episodes[trial_index % len(episodes)]
-            repeat = trial_index // len(episodes)
-            jobs.append({
-                "task": task,
-                "demo_file": demo_files[task],
-                "episode": episode,
-                "repeat": repeat,
-                "env_seed": _trial_seed(
-                    base_seed=seed,
-                    task=task,
-                    episode=episode,
-                    repeat=0,
-                    stream="env",
-                ),
-                "policy_seed": _trial_seed(
-                    base_seed=seed,
-                    task=task,
-                    episode=episode,
-                    repeat=repeat,
-                    stream="policy",
-                ),
-            })
-    # Shuffle complete trial identities so tasks are selected randomly while staying reproducible.
-    random.Random(seed).shuffle(jobs)
-    return jobs
+def _selected_task_files(*, task_files, task):
+    """Validate an optional task selector while preserving configured task order."""
+    if task is None:
+        return task_files
+    if task not in task_files:
+        raise ValueError(f"Unknown task {task!r}; checkpoint tasks: {', '.join(task_files)}")
+    return {task: task_files[task]}
 
 
 class SuiteStatus:
@@ -132,21 +90,22 @@ def run_suite(
     max_env_steps,
     libero_checkout,
     viewer_enabled,
+    task=None,
     stream=sys.stdout):
-    """Run the randomized held-out episode suite and print live task progress."""
-    jobs = build_suite_jobs(
-        checkpoint_state=checkpoint_state,
-        episodes_per_task=episodes_per_task,
-        seed=seed,
+    """Run official fixed-state benchmark episodes and print live task progress."""
+    task_files = _selected_task_files(task_files=policy["task_files"], task=task)
+    jobs = _rollout_jobs(
+        task_files=task_files,
+        settings={"seed": seed, "trials_per_task": episodes_per_task},
     )
     status = SuiteStatus(stream=stream, total_per_task=episodes_per_task)
     results = []
     for job in jobs:
         random.seed(job["env_seed"])
         np.random.seed(job["env_seed"])
-        with open_episode(
+        with open_benchmark_episode(
             demo_file=job["demo_file"],
-            episode_name=job["episode"],
+            state_index=job["state_index"],
             libero_checkout=libero_checkout,
         ) as (env, instruction, observation):
             torch.manual_seed(job["policy_seed"])
@@ -180,10 +139,10 @@ def run_suite(
         successes = sum(stats["successes"] for stats in per_task.values())
         print(f"completed {len(results)}/{len(jobs)} episodes: {successes}/{len(results)} successes",
               file=stream, flush=True)
-        for task in checkpoint_state["config"]["dataset"]["tasks"]:
-            if task in per_task:
-                stats = per_task[task]
-                print(f"{task} ==> [{stats['successes']} / {stats['trials']}] successes",
+        for task_name in checkpoint_state["config"]["dataset"]["tasks"]:
+            if task_name in per_task:
+                stats = per_task[task_name]
+                print(f"{task_name} ==> [{stats['successes']} / {stats['trials']}] successes",
                       file=stream, flush=True)
     if len(results) != len(jobs):
         print("stopped early (viewer closed)", file=stream, flush=True)
@@ -217,7 +176,7 @@ def _run_single(*, args, policy):
 
 
 def main():
-    """Load the selected checkpoint and run one episode or a randomized per-task suite."""
+    """Load the selected checkpoint and run one episode or the official benchmark suite."""
     args = parse_args()
 
     if not torch.cuda.is_available():
@@ -226,8 +185,8 @@ def main():
     if args.episodes_per_task is None:
         return _run_single(args=args, policy=policy)
 
-    if args.task is not None or args.demo_file is not None:
-        raise ValueError("--task and --demo-file apply only to single-episode mode")
+    if args.demo_file is not None:
+        raise ValueError("--demo-file applies only to single-episode mode")
     checkpoint_state = read_checkpoint(args.checkpoint)
     seed = args.seed if args.seed is not None else checkpoint_state["config"]["rollout"]["seed"]
     results = run_suite(
@@ -239,8 +198,10 @@ def main():
         max_env_steps=args.max_steps,
         libero_checkout=args.libero_checkout,
         viewer_enabled=args.viewer,
+        task=args.task,
     )
-    total = len(checkpoint_state["config"]["dataset"]["tasks"]) * args.episodes_per_task
+    task_files = _selected_task_files(task_files=policy["task_files"], task=args.task)
+    total = len(task_files) * args.episodes_per_task
     return 0 if len(results) == total else 1
 
 

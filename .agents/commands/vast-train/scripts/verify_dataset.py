@@ -11,6 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from nano_pi0.benchmarking import dataloader, evaluation
+from nano_pi0.libero_states import verify_initial_states
 from nano_pi0.training import config as config_module
 from nano_pi0.training.data import build_dataset
 
@@ -43,10 +44,11 @@ def verify_transfer(*, config_path: Path, manifest_path: Path, dataset_root: Pat
     ):
         raise ValueError("Dataset manifest must contain a root string and files mapping")
 
-    if evaluation.is_evaluation_config(path=config_path):
+    evaluation_only = evaluation.is_evaluation_config(path=config_path)
+    if evaluation_only:
         config = evaluation.load_evaluation_config(path=config_path)
     elif dataloader.is_dataloader_config(path=config_path):
-        config = dataloader.load_dataloader_config(path=config_path)
+        config = dataloader.load_dataloader_config(path=config_path)["workload_config"]
     else:
         config = config_module.load_config(path=config_path)
     settings = config["dataset"]
@@ -104,6 +106,13 @@ def verify_transfer(*, config_path: Path, manifest_path: Path, dataset_root: Pat
         raise ValueError("Dataset verification loaded zero samples")
     if len(dataset.cameras) != 2:
         raise ValueError(f"Expected 2 camera views, found {len(dataset.cameras)}")
+
+    # Training rollouts use starts from the pinned checkout, not the S3 demo files.
+    if not evaluation_only and config["rollout"]["enabled"]:
+        verify_initial_states(
+            task_files=configured_files,
+            libero_checkout=PROJECT_ROOT / "third_party" / "LIBERO",
+        )
 
     per_task = {task: 0 for task in configured_files}
     for task in dataset.task:

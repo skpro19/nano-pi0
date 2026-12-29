@@ -715,8 +715,13 @@ class DatasetVerificationTests(unittest.TestCase):
             config = self._write_config(
                 path=base / "train.yaml", root=root, tasks=["first", "second"], H=17)
             manifest = self._write_manifest(path=base / "manifest.json", root=root)
-            summary = verify_dataset.verify_transfer(
-                config_path=config, manifest_path=manifest, dataset_root=root)
+            with mock.patch.object(verify_dataset, "verify_initial_states") as verify:
+                summary = verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
+            verify.assert_called_once_with(
+                task_files={name: root / f"{name}_demo.hdf5" for name in ("first", "second")},
+                libero_checkout=PROJECT / "third_party" / "LIBERO",
+            )
             self.assertEqual(summary["files"], 2)
             self.assertEqual(summary["tasks"], 2)
             self.assertEqual(summary["action_chunk_size"], 17)

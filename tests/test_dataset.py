@@ -358,6 +358,49 @@ class SplitProvenanceTests(unittest.TestCase):
         changed = episode_split(train_loader=train_loader, val_loader=val_loader)
         self.assertNotEqual(split["fingerprint"], changed["fingerprint"])
 
+    def test_no_validation_split_records_all_episodes_as_training(self):
+        """Without validation, provenance keeps every task episode in train and none held out."""
+        directory = self.enterContext(TemporaryDirectory())
+        root = Path(directory)
+        task_files = {
+            "first": write_task_file(
+                path=root / "first_demo.hdf5",
+                instruction="pick up the bowl",
+                episode_lengths=[3, 4],
+            ),
+            "second": write_task_file(
+                path=root / "second_demo.hdf5",
+                instruction="place the bowl on the plate",
+                episode_lengths=[2, 3],
+            ),
+        }
+        config = {
+            "dataset": {"root": str(root), "tasks": ["first", "second"]},
+            "model": {"action_chunk_size": 2},
+            "batch_size": 2,
+            "shuffle": False,
+            "num_workers": 0,
+            "pin_memory": False,
+            "drop_last": False,
+            "persistent_workers": False,
+            "seed": 7,
+            "validation": {"enabled": False, "fraction": 0.5, "every_n_steps": 1},
+        }
+        train_loader, val_loader, _ = build_data(config)
+        self.assertIsNone(val_loader)
+        split = episode_split(train_loader=train_loader, val_loader=val_loader)
+        self.assertEqual(split["validation"], [])
+        self.assertEqual(
+            split["train"],
+            [
+                ("first", "demo_0"),
+                ("first", "demo_1"),
+                ("second", "demo_0"),
+                ("second", "demo_1"),
+            ],
+        )
+        self.assertEqual(len(split["fingerprint"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

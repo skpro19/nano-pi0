@@ -277,12 +277,70 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(self.latest().with_name("best_validation.pt").exists())
         self.assertEqual(torch.load(self.latest(), weights_only=True)["global_step"], 5)
 
+    def test_rollout_without_validation_and_resume(self):
+        """Rollouts can run without offline validation and resume pending scoring."""
+        self.config["validation"]["enabled"] = False
+        self.config["num_steps"] = 4
+        self.config["checkpoint"]["save_every_n_steps"] = 4
+        self.config["rollout"] = {"enabled": True, "every_n_steps": 4}
+        with patch(
+            "scripts.train.evaluate_rollouts",
+            side_effect=RuntimeError("rollout interrupted"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rollout interrupted"):
+                run_training(config=self.config, device=torch.device("cpu"))
+
+        path = self.latest()
+        pending = torch.load(path, weights_only=True)
+        self.assertEqual(pending["global_step"], 4)
+        self.assertTrue(pending["completed"])
+        self.assertTrue(pending["rollout_pending"])
+        self.assertEqual(pending["episode_split"]["validation"], [])
+        self.assertEqual(
+            pending["episode_split"]["train"],
+            [("pick", "demo_0"), ("pick", "demo_1"), ("pick", "demo_2")],
+        )
+
+        with (
+            patch(
+                "scripts.train.train_step",
+                side_effect=AssertionError("resume must not train past num_steps"),
+            ),
+            patch(
+                "scripts.train.evaluate_rollouts",
+                return_value=[{"task": "pick", "success": True}],
+            ) as rollouts,
+        ):
+            run_training(
+                config=self.config,
+                device=torch.device("cpu"),
+                resume=path,
+            )
+        rollouts.assert_called_once()
+        self.assertNotIn("subset", rollouts.call_args.kwargs)
+        self.assertEqual(
+            rollouts.call_args.kwargs["task_files"],
+            {"pick": self.root / "pick_demo.hdf5"},
+        )
+        completed = torch.load(path, weights_only=True)
+        self.assertEqual(completed["global_step"], 4)
+        self.assertTrue(completed["completed"])
+        self.assertFalse(completed["rollout_pending"])
+        self.assertEqual(completed["success_rate"], 1.0)
+        self.assertEqual(completed["best_success_rate"], 1.0)
+        self.assertEqual(completed["best_success_step"], 4)
+        self.assertTrue(path.with_name("best.pt").is_file())
+        self.assertFalse(path.with_name("best_validation.pt").exists())
+        events = EventAccumulator(str(self.root / "logs" / completed["run_id"] / "val")).Reload()
+        self.assertEqual(events.Scalars("rollout/overall/success_rate")[0].value, 1.0)
+        self.assertNotIn("step/loss", events.Tags()["scalars"])
+
     def test_reject_old_checkpoint(self):
-        """Reject even a fully populated v9 checkpoint before constructing the policy."""
+        """Reject even a fully populated v10 checkpoint before constructing the policy."""
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 10)
+        self.assertEqual(state["format_version"], 11)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "rollout_pending",
@@ -292,7 +350,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("batches_in_epoch", "epoch_start_generators"):
             self.assertNotIn(key, state)
         self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
-        state["format_version"] = 9
+        state["format_version"] = 10
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
@@ -300,12 +358,12 @@ class CheckpointTests(unittest.TestCase):
             policy.assert_not_called()
 
     def test_missing_policy_settings(self):
-        """Never substitute defaults for missing v10 model or dataset settings."""
+        """Never substitute defaults for missing v11 model or dataset settings."""
         path = self.root / "incomplete.pt"
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 10, "config": config}, path)
+            torch.save({"format_version": 11, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 
@@ -655,7 +713,7 @@ class CheckpointTests(unittest.TestCase):
         bad_path = self.root / "bad.pt"
         cases = []
         old_format = dict(complete)
-        old_format["format_version"] = 9
+        old_format["format_version"] = 10
         cases.append((old_format, "format_version"))
         missing_optimizer = dict(complete)
         del missing_optimizer["optimizer"]

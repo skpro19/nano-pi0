@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 10,
+        "format_version": 11,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,

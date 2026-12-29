@@ -1,9 +1,13 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import torch
 from torch import nn
+import yaml
 
+from nano_pi0.training.config import CONFIG_PATH, PROJECT_ROOT, load_config
 from nano_pi0.training.data import build_data, fit_normalizer, split_episodes
 from nano_pi0.training.engine import train_one_epoch, validate
 from nano_pi0.training.loss import flow_matching_loss
@@ -352,6 +356,57 @@ class BuildDataTests(unittest.TestCase):
             normalizer.robot_states_mean,
             torch.tensor([7.0, 7.0]),
         ))
+
+
+class RolloutConfigValidationTests(unittest.TestCase):
+    def base_settings(self):
+        return yaml.safe_load(CONFIG_PATH.read_text())
+
+    def load_mapping(self, settings):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "train.yaml"
+            path.write_text(yaml.safe_dump(settings))
+            return load_config(path=path)
+
+    def test_rollouts_do_not_require_offline_validation(self):
+        """Enabled rollouts are valid when the offline validation split is disabled."""
+        settings = self.base_settings()
+        settings["validation"]["enabled"] = False
+        settings["rollout"]["enabled"] = True
+        config = self.load_mapping(settings)
+        self.assertFalse(config["validation"]["enabled"])
+        self.assertTrue(config["rollout"]["enabled"])
+
+    def test_enabled_trials_per_task_is_capped_at_fifty(self):
+        """Reject an enabled rollout above the trial cap, allowing unlimited disabled trials."""
+        settings = self.base_settings()
+        settings["rollout"]["enabled"] = True
+        settings["rollout"]["trials_per_task"] = 50
+        self.assertEqual(self.load_mapping(settings)["rollout"]["trials_per_task"], 50)
+
+        settings["rollout"]["trials_per_task"] = 51
+        with self.assertRaisesRegex(ValueError, "trials_per_task"):
+            self.load_mapping(settings)
+
+        settings["rollout"]["enabled"] = False
+        self.assertEqual(self.load_mapping(settings)["rollout"]["trials_per_task"], 51)
+
+    def test_production_and_smoke_configs_disable_validation_and_bound_rollouts(self):
+        """Keep production budgets at 220 steps, smoke cheap, and trials/actions unchanged."""
+        expected = {
+            "train.yaml": (220, 10),
+            "vast-train.yaml": (220, 10),
+            "vast-train-single-task.yaml": (220, 10),
+            "vast-smoke.yaml": (20, 1),
+        }
+        for filename, (max_env_steps, trials_per_task) in expected.items():
+            with self.subTest(filename=filename):
+                config = load_config(path=PROJECT_ROOT / "configs" / filename)
+                self.assertFalse(config["validation"]["enabled"])
+                self.assertTrue(config["rollout"]["enabled"])
+                self.assertEqual(config["rollout"]["max_env_steps"], max_env_steps)
+                self.assertEqual(config["rollout"]["trials_per_task"], trials_per_task)
+                self.assertEqual(config["rollout"]["execute_action_steps"], 10)
 
 
 class EpochMSETests(unittest.TestCase):

@@ -64,7 +64,9 @@ on a slow one.
   operations. Keep the local host running for supervision and forwarding.
 - Require pinned CUDA/EGL/LIBERO setup, private credential transfer, dataset
   size/SHA-256 verification via `s3://nano-pi0/datasets/libero_spatial/`, and
-  verified pinned SmolVLM2 prefetch before launch.
+  verified pinned SmolVLM2 prefetch before launch. For enabled training
+  rollouts, also verify every configured task's official LIBERO `.pruned_init`
+  initial states (50 starts) on the remote checkout before launch.
 - W&B-enabled training requires `WANDB_API_KEY` in the local environment or `.env`.
   Never print the key or put it in a training config.
 - After durable launch intent **only the training watcher** may destroy, and only
@@ -74,6 +76,10 @@ on a slow one.
   (including the native W&B transaction when enabled) and any TensorBoard scalar checks.
   Failed success verification retains the rental unless the operator explicitly
   set `DESTROY_ON_BACKUP_FAILURE=yes`.
+
+Training rollouts use the official LIBERO starts, execute 10 open-gripper settle
+steps, and run no final evaluation after training. When offline validation is
+disabled, no validation-loss checkpoint or metric is required.
 
 ## Response and interruptions
 

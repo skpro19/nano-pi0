@@ -12,21 +12,17 @@ import h5py
 import numpy as np
 import torch
 
+from nano_pi0.constants import BENCHMARK_STATES
 from nano_pi0.libero_demo import DEFAULT_DEMO, resolve_model_assets, task_spec, text
+from nano_pi0.libero_states import benchmark_task
 
 DEFAULT_LIBERO_CHECKOUT = Path(__file__).resolve().parents[1] / "third_party" / "LIBERO"
 REQUIRED_CAMERA_NAMES = ("agentview", "robot0_eye_in_hand")
 
 
 @contextmanager
-def open_episode(
-    *,
-    demo_file: Path = DEFAULT_DEMO,
-    episode_name: str = "demo_0",
-    libero_checkout: Path = DEFAULT_LIBERO_CHECKOUT):
-    """Restore one recorded LIBERO state and yield the env, instruction and observation."""
-    import robosuite
-
+def _libero_config(*, demo_file, libero_checkout):
+    """Keep both benchmark and demonstration environments isolated from ~/.libero."""
     demo_file = Path(demo_file).resolve()
     libero_checkout = Path(libero_checkout).resolve()
     libero_root = libero_checkout / "libero" / "libero"
@@ -45,6 +41,62 @@ def open_episode(
         previous_config = os.environ.get("LIBERO_CONFIG_PATH")
         os.environ["LIBERO_CONFIG_PATH"] = directory
         sys.path.insert(0, str(libero_checkout))
+        try:
+            yield libero_root
+        finally:
+            sys.path.pop(0)
+            if previous_config is None:
+                del os.environ["LIBERO_CONFIG_PATH"]
+            else:
+                os.environ["LIBERO_CONFIG_PATH"] = previous_config
+
+
+def _restore_benchmark_state(*, wrapper, state):
+    """Restore the official start and settle with an open gripper before policy step 1."""
+    wrapper.reset()
+    if state.shape != wrapper.get_sim_state().shape:
+        raise ValueError("Benchmark initial state does not match the simulator state")
+    wrapper.set_init_state(state)
+    for _ in range(10):
+        observation, _, _, _ = wrapper.step([0, 0, 0, 0, 0, 0, -1])
+    return observation
+
+
+@contextmanager
+def open_benchmark_episode(
+    *,
+    demo_file: Path,
+    state_index: int,
+    libero_checkout: Path = DEFAULT_LIBERO_CHECKOUT):
+    """Start an official headless episode using the benchmark's BDDL, not a demo XML."""
+    if type(state_index) is not int or not 0 <= state_index < BENCHMARK_STATES:
+        raise ValueError(f"Expected a benchmark state index from 0 to {BENCHMARK_STATES - 1}")
+    with _libero_config(demo_file=demo_file, libero_checkout=libero_checkout) as root:
+        from libero.libero.benchmark import task_maps
+        from libero.libero.envs import OffScreenRenderEnv
+
+        bddl, states = benchmark_task(demo_file=Path(demo_file), libero_root=root)
+        # LIBERO's benchmark prompt matches training, unlike the BDDL's internal wording.
+        instruction = task_maps[bddl.parent.name][bddl.stem].language
+        wrapper = OffScreenRenderEnv(bddl_file_name=str(bddl))
+        try:
+            observation = _restore_benchmark_state(wrapper=wrapper, state=states[state_index])
+            # The policy loop uses robosuite's action_dim and LIBERO's _check_success.
+            yield wrapper.env, instruction, observation
+        finally:
+            wrapper.close()
+
+
+@contextmanager
+def open_episode(
+    *,
+    demo_file: Path = DEFAULT_DEMO,
+    episode_name: str = "demo_0",
+    libero_checkout: Path = DEFAULT_LIBERO_CHECKOUT):
+    """Restore one recorded LIBERO state and yield the env, instruction and observation."""
+    import robosuite
+
+    with _libero_config(demo_file=demo_file, libero_checkout=libero_checkout) as libero_root:
         env = None
         try:
             from libero.libero.envs import TASK_MAPPING
@@ -91,11 +143,6 @@ def open_episode(
         finally:
             if env is not None:
                 env.close()
-            sys.path.pop(0)
-            if previous_config is None:
-                del os.environ["LIBERO_CONFIG_PATH"]
-            else:
-                os.environ["LIBERO_CONFIG_PATH"] = previous_config
 
 
 def predict_action_chunk(**kwargs):

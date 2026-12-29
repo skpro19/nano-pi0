@@ -13,6 +13,9 @@ ROBOT_STATE_DIM: int = 9
 # | 6   | Gripper command (-1 open, +1 close) |
 ACTION_DIM: int = 7
 
+# Number of official starts per task in LIBERO's .pruned_init files.
+BENCHMARK_STATES: int = 50
+
 # LIBERO HDF5 observation keys
 CAMERA_OBS_KEYS: tuple[str, str] = ("agentview_rgb", "eye_in_hand_rgb")
 ROBOT_STATE_OBS_KEY: str = "robot_states"

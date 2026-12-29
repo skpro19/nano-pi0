@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from nano_pi0.constants import BENCHMARK_STATES
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "configs" / "train.yaml"
 
@@ -174,8 +176,6 @@ def validate_config(config):
     rollout = config["rollout"]
     if not isinstance(rollout["enabled"], bool):
         raise ValueError("rollout.enabled must be a boolean")
-    if rollout["enabled"] and not validation["enabled"]:
-        raise ValueError("rollout requires validation.enabled for held-out episodes")
     for key in (
         "every_n_steps",
         "trials_per_task",
@@ -186,6 +186,8 @@ def validate_config(config):
     ):
         if type(rollout[key]) is not int or rollout[key] < 1:
             raise ValueError(f"rollout.{key} must be a positive integer")
+    if rollout["enabled"] and rollout["trials_per_task"] > BENCHMARK_STATES:
+        raise ValueError(f"rollout.trials_per_task must not exceed {BENCHMARK_STATES}")
     if rollout["batch_size"] > rollout["width"]:
         raise ValueError("rollout.batch_size must not exceed rollout.width")
     if rollout["execute_action_steps"] > chunk_size:

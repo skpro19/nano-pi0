@@ -144,7 +144,9 @@ def required_resume_best_files(*, state: dict, config: dict) -> list[str]:
         return []
     required = []
     best_val_loss = state.get("best_val_loss")
-    if (isinstance(best_val_loss, (int, float)) and not isinstance(best_val_loss, bool)
+    if (config["validation"]["enabled"]
+            and isinstance(best_val_loss, (int, float))
+            and not isinstance(best_val_loss, bool)
             and math.isfinite(best_val_loss)):
         required.append("best_validation.pt")
     if state.get("best_success_rate") is not None or state.get("best_success_step") is not None:

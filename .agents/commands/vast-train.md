@@ -29,8 +29,9 @@ Supported training configs must satisfy the current strict schema:
   reuse is not implemented. `gpu_resident: true` then materializes the verified
   cache on device for training.
 - `validation` and `rollout` sections remain required by the strict config parser,
-  but training does not compute validation loss or run LIBERO rollouts. The saved
-  rollout settings are available to the separate offline evaluator.
+  but training does not compute validation loss or run LIBERO rollouts. The shipped
+  training presets set `rollout.enabled: false`; the saved rollout settings remain
+  available to the separate offline evaluator.
 - `configs/benchmark-rollouts.yaml` is retired: its training-loop benchmark still
   targeted removed validation/rollout hooks, so the driver rejects it before
   rental. Dedicated evaluation, dataloader and follow-up benchmark configs are

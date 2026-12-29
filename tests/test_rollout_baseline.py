@@ -19,6 +19,7 @@ class BenchmarkTest(unittest.TestCase):
         expected["wandb"]["enabled"] = False
         expected["validation"]["enabled"] = True
         # benchmark-dataloader.yaml pins this file's exact bytes, including max_env_steps.
+        expected["rollout"]["enabled"] = True
         expected["rollout"]["max_env_steps"] = 300
         self.assertEqual(config, expected)
         self.assertTrue(config["validation"]["enabled"])

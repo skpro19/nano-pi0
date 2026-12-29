@@ -35,7 +35,7 @@ validation:
   every_n_steps: 200
 
 rollout:
-  enabled: true
+  enabled: false  # Training no longer runs rollouts; scoring is offline.
   every_n_steps: 200
   width: 16
   batch_size: 16

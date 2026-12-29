@@ -392,7 +392,7 @@ class RolloutConfigValidationTests(unittest.TestCase):
         self.assertEqual(self.load_mapping(settings)["rollout"]["trials_per_task"], 51)
 
     def test_production_and_smoke_configs_disable_validation_and_bound_rollouts(self):
-        """Keep production budgets at 220 steps, smoke cheap, and trials/actions unchanged."""
+        """Training presets disable training-time rollouts while keeping offline evaluation bounds."""
         expected = {
             "train.yaml": (220, 10),
             "vast-train.yaml": (220, 10),
@@ -403,7 +403,7 @@ class RolloutConfigValidationTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 config = load_config(path=PROJECT_ROOT / "configs" / filename)
                 self.assertFalse(config["validation"]["enabled"])
-                self.assertTrue(config["rollout"]["enabled"])
+                self.assertFalse(config["rollout"]["enabled"])
                 self.assertEqual(config["rollout"]["max_env_steps"], max_env_steps)
                 self.assertEqual(config["rollout"]["trials_per_task"], trials_per_task)
                 self.assertEqual(config["rollout"]["execute_action_steps"], 10)

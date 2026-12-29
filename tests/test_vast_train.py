@@ -773,15 +773,31 @@ class DatasetVerificationTests(unittest.TestCase):
             with mock.patch.object(verify_dataset, "verify_initial_states") as verify:
                 summary = verify_dataset.verify_transfer(
                     config_path=config, manifest_path=manifest, dataset_root=root)
-            verify.assert_called_once_with(
-                task_files={name: root / f"{name}_demo.hdf5" for name in ("first", "second")},
-                libero_checkout=PROJECT / "third_party" / "LIBERO",
-            )
+            verify.assert_not_called()
             self.assertEqual(summary["files"], 2)
             self.assertEqual(summary["tasks"], 2)
             self.assertEqual(summary["action_chunk_size"], 17)
             self.assertEqual(summary["per_task"], {"first": 3, "second": 3})
             self.assertEqual(summary["samples"], 6)
+
+    def test_verify_transfer_checks_initial_states_when_rollout_enabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "dataset"
+            root.mkdir()
+            self._write_task(path=root / "first_demo.hdf5")
+            config = self._write_config(path=base / "train.yaml", root=root, tasks=["first"])
+            settings = yaml.safe_load(config.read_text())
+            settings["rollout"]["enabled"] = True
+            config.write_text(yaml.safe_dump(settings))
+            manifest = self._write_manifest(path=base / "manifest.json", root=root)
+            with mock.patch.object(verify_dataset, "verify_initial_states") as verify:
+                verify_dataset.verify_transfer(
+                    config_path=config, manifest_path=manifest, dataset_root=root)
+            verify.assert_called_once_with(
+                task_files={"first": root / "first_demo.hdf5"},
+                libero_checkout=PROJECT / "third_party" / "LIBERO",
+            )
 
     def test_verify_transfer_rejects_unlisted_configured_task(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -2,10 +2,13 @@
 
 from contextlib import contextmanager
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+
+import numpy as np
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -81,18 +84,47 @@ def record_video(path, env):
     print(f"Video saved to {path}")
 
 
+def _overlay_anchor(*, model, camid):
+    """Place a label anchor near the upper-left of the fixed agent-view frame."""
+    import mujoco
+
+    distance = 0.5
+    half_height = distance * math.tan(math.radians(float(model.cam_fovy[camid]) / 2))
+    half_width = half_height * 16 / 9
+    local = np.array([-0.92 * half_width, 0.70 * half_height, -distance], dtype=np.float64)
+    rotated = np.zeros(3, dtype=np.float64)
+    mujoco.mju_rotVecQuat(rotated, local, model.cam_quat[camid])
+    return model.cam_pos[camid] + rotated
+
+
 @contextmanager
-def live_viewer(env):
-    """Open a passive viewer using the agent-view camera."""
+def live_viewer(env, *, label=None):
+    """Open a passive viewer using the agent-view camera with optional overlay text."""
     import mujoco
     import mujoco.viewer
 
     model, data = env.sim.model._model, env.sim.data._data
     with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
         with viewer.lock():
+            camid = env.sim.model.camera_name2id("agentview")
             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
-            viewer.cam.fixedcamid = env.sim.model.camera_name2id("agentview")
+            viewer.cam.fixedcamid = camid
             viewer.opt.geomgroup[0] = 0  # Hide collision geometry, as in the agent-view video.
             viewer.opt.geomgroup[1] = 1
+            viewer.opt.label = mujoco.mjtLabel.mjLABEL_NONE
+            if label is not None:
+                # An invisible user-scene geom anchors readable text inside the viewer.
+                scene = viewer.user_scn
+                scene.ngeom = 1
+                geom = scene.geoms[0]
+                mujoco.mjv_initGeom(
+                    geom,
+                    mujoco.mjtGeom.mjGEOM_SPHERE,
+                    np.array([1e-6, 1e-6, 1e-6]),
+                    _overlay_anchor(model=model, camid=camid),
+                    np.eye(3).reshape(-1),
+                    np.zeros(4, dtype=np.float32),
+                )
+                geom.label = str(label)[:99]
         viewer.sync()
         yield viewer

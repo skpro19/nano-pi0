@@ -150,7 +150,7 @@ def run_suite(
             libero_checkout=libero_checkout,
         ) as (env, instruction, observation):
             torch.manual_seed(job["policy_seed"])
-            viewer_context = live_viewer(env) if viewer_enabled else nullcontext()
+            viewer_context = live_viewer(env, label=job["task"]) if viewer_enabled else nullcontext()
             with viewer_context as viewer:
                 status.rolling_out(task=job["task"])
                 success, steps, exit_reason = run_episode(
@@ -201,7 +201,7 @@ def _run_single(*, args, policy):
         episode_name=args.episode,
         libero_checkout=args.libero_checkout,
     ) as (env, instruction, observation):
-        viewer_context = live_viewer(env) if args.viewer else nullcontext()
+        viewer_context = live_viewer(env, label=task) if args.viewer else nullcontext()
         with viewer_context as viewer:
             success, steps, exit_reason = run_episode(
                 env=env,

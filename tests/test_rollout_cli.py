@@ -206,7 +206,7 @@ class SuiteRunnerTests(unittest.TestCase):
             return False, 1, "viewer_closed"
 
         @contextmanager
-        def fake_live_viewer(env):
+        def fake_live_viewer(env, *, label=None):
             yield object()
 
         stream = io.StringIO()

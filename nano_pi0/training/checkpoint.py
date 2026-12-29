@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 12 adds cached-VLM feature identity and required feature settings.
-FORMAT_VERSION = 12
+# Version 13 requires the GPU-resident feature-cache setting alongside cached identity.
+FORMAT_VERSION = 13
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",

@@ -27,6 +27,7 @@ vlm_feature_cache:
   enabled: false
   directory: outputs/features
   shard_rows: 4096
+  gpu_resident: true
 
 validation:
   enabled: false

@@ -23,6 +23,7 @@ from nano_pi0.training.features import (
 )
 from nano_pi0.training.engine import validate
 from nano_pi0.training.loss import flow_matching_loss
+from nano_pi0.training.resident import ResidentData
 from scripts.train import run_training
 from tests.test_training_settings import make_settings
 
@@ -37,13 +38,11 @@ class FeatureDataset(Dataset):
         self.episode_key = list(zip(self.task, self.episode))
         self.instructions = ["pick", "pick", "place", "place"]
         self.t = torch.tensor([0, 0, 0, 1] if duplicate_key else [0, 1, 0, 1])
-        self.actions_chunk = (
-            torch.arange(len(self.task) * self.H * 7, dtype=torch.float32)
-            .reshape(len(self.task), self.H, 7)
-            .mul(0.01)
+        # Each two-frame episode contributes length + H - 1 padded action rows.
+        self.actions_padded = (
+            torch.arange(6 * 7, dtype=torch.float32).reshape(6, 7).mul(0.01)
         )
-        self.actions_padded = torch.arange(len(self.task) * 7, dtype=torch.float32).reshape(len(self.task), 7).mul(0.01)
-        self.actions_offset = torch.zeros(len(self.task), dtype=torch.int64)
+        self.actions_offset = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
         self.robot_states = (
             torch.arange(len(self.task) * 9, dtype=torch.float32)
             .reshape(len(self.task), 9)
@@ -55,15 +54,19 @@ class FeatureDataset(Dataset):
             for index in range(len(self.task)):
                 frames[index].fill_(index)
             self.cameras[obs_key] = frames
-        self.is_padded = torch.zeros(len(self.task), self.H, dtype=torch.bool)
+        self.is_padded = torch.tensor(
+            [False, False, True, False, False, True],
+            dtype=torch.bool,
+        )
 
     def __len__(self):
         return len(self.task)
 
     def __getitem__(self, index):
+        start = index + int(self.actions_offset[index])
         return {
             "instructions": self.instructions[index],
-            "actions": self.actions_chunk[index],
+            "actions": self.actions_padded[start: start + self.H],
             "robot_states": self.robot_states[index],
             "cameras": {
                 obs_key: frames[index]
@@ -72,7 +75,7 @@ class FeatureDataset(Dataset):
             "task": self.task[index],
             "episode": self.episode[index],
             "t": int(self.t[index]),
-            "is_padded": self.is_padded[index],
+            "is_padded": self.is_padded[start: start + self.H],
         }
 
 
@@ -336,6 +339,26 @@ class FeatureCacheTests(unittest.TestCase):
             feature_cache=cache,
         )
         torch.testing.assert_close(cached_validation, online_validation, rtol=0, atol=1e-6)
+
+        resident = ResidentData(
+            dataset=self.dataset,
+            cache=cache,
+            normalizer=normalizer,
+            device=torch.device("cpu"),
+            train_dataset=self.dataset,
+            validation_dataset=self.dataset,
+        )
+        resident_validation = validate(
+            model=cached_model,
+            normalizer=normalizer,
+            dataloader=resident.validation_batches(batch_size=2),
+            device=torch.device("cpu"),
+            seed=42,
+            pre_normalized=True,
+        )
+        torch.testing.assert_close(resident_validation, online_validation, rtol=0, atol=1e-6)
+        resident_batch = resident.train_batch(positions=[0, 2])
+        self.assertEqual(resident_batch["vlm_tokens"].shape, (2, 5, 4))
         for online_parameter, cached_parameter in zip(
             online_model.action_expert.parameters(),
             cached_model.action_expert.parameters(),
@@ -353,7 +376,7 @@ class FeatureCacheTests(unittest.TestCase):
         config = make_settings(
             num_steps=2,
             batch_size=2,
-            shuffle=False,
+            shuffle=True,
             learning_rate=0.001,
             dataset={"root": "unused", "tasks": ["alpha"]},
             model={
@@ -365,6 +388,7 @@ class FeatureCacheTests(unittest.TestCase):
                 "enabled": True,
                 "directory": str(self.cache_dir),
                 "shard_rows": 2,
+                "gpu_resident": True,
             },
             validation={"enabled": False, "fraction": 0.1, "every_n_steps": 1},
             rollout={
@@ -403,7 +427,7 @@ class FeatureCacheTests(unittest.TestCase):
             run_training(config=config, device=torch.device("cpu"))
         latest, = (self.root / "checkpoints").glob("*/latest.pt")
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 12)
+        self.assertEqual(state["format_version"], 13)
         self.assertEqual(state["feature_identity"], cache.identity)
         self.assertEqual(state["global_step"], 2)
 

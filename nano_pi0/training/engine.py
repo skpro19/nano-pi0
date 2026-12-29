@@ -17,7 +17,8 @@ def train_step(
     global_step,
     writer,
     log_interval,
-    feature_cache=None):
+    feature_cache=None,
+    pre_normalized=False):
     """Run one optimizer update and return its loss, target count and new step."""
     model.train()
     optimizer.zero_grad()
@@ -27,6 +28,7 @@ def train_step(
         batch=batch,
         device=device,
         feature_cache=feature_cache,
+        pre_normalized=pre_normalized,
     )
     loss.backward()
 
@@ -57,7 +59,8 @@ def train_one_epoch(
     global_step,
     writer,
     log_interval,
-    feature_cache=None):
+    feature_cache=None,
+    pre_normalized=False):
     """Run one full pass and return its mean loss and completed update count."""
     metric = EpochMSE(device)
     for batch in dataloader:
@@ -71,6 +74,7 @@ def train_one_epoch(
             writer=writer,
             log_interval=log_interval,
             feature_cache=feature_cache,
+            pre_normalized=pre_normalized,
         )
         metric.update(loss=loss, elements=elements)
 
@@ -85,7 +89,8 @@ def validate(
     dataloader,
     device,
     seed: int,
-    feature_cache=None):
+    feature_cache=None,
+    pre_normalized=False):
     """Compare checkpoints with the same noise and flow times in eval mode."""
     model.eval()
     generator = torch.Generator(device=device).manual_seed(seed)
@@ -98,6 +103,7 @@ def validate(
             device=device,
             noise_generator=generator,
             feature_cache=feature_cache,
+            pre_normalized=pre_normalized,
         )
         metric.update(loss=loss, elements=elements)
     return metric.mean()

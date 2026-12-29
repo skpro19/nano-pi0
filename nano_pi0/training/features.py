@@ -451,6 +451,59 @@ class FeatureCache:
             index=index,
         )
 
+    def rows_for_keys(self, *, keys: list[tuple[str, str, int]]) -> list[int]:
+        """Map ordered sample identities to canonical cache row numbers."""
+        rows = []
+        for raw_key in keys:
+            key = (
+                _require_string(value=raw_key[0], name="task"),
+                _require_string(value=raw_key[1], name="episode"),
+                _require_frame(value=raw_key[2]),
+            )
+            if key not in self._index:
+                raise KeyError(f"Missing cached features for sample {key}")
+            rows.append(self._index[key])
+        return rows
+
+    def max_tokens(self) -> int:
+        """Return the widest shard token dimension needed for one GPU array."""
+        return max(int(shard["num_tokens"]) for shard in self.manifest["shards"])
+
+    def resident_bytes_estimate(self) -> int:
+        """Estimate fixed-width BF16 feature and visibility-mask storage bytes."""
+        max_tokens = self.max_tokens()
+        rows = self.manifest["sample_count"]
+        return rows * max_tokens * self.d_vlm * 2 + rows * max_tokens
+
+    def materialize(self, *, device: torch.device):
+        """Copy all cached rows into fixed-width token and visibility tensors."""
+        max_tokens = self.max_tokens()
+        rows = self.manifest["sample_count"]
+        features = torch.zeros(
+            (rows, max_tokens, self.d_vlm),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        visible = torch.zeros((rows, max_tokens), dtype=torch.bool, device=device)
+        for shard_number, shard in enumerate(self.manifest["shards"]):
+            row_start = shard["row_start"]
+            row_end = shard["row_end"]
+            tokens = shard["num_tokens"]
+            source_features = self._features[shard_number]
+            source_masks = self._masks[shard_number]
+            for offset in range(0, row_end - row_start, 256):
+                end = min(offset + 256, row_end - row_start)
+                feature_block = np.array(source_features[offset:end], copy=True)
+                feature_tensor = torch.from_numpy(feature_block).view(torch.bfloat16)
+                features[row_start + offset: row_start + end, :tokens].copy_(
+                    feature_tensor.to(device=device, dtype=torch.bfloat16)
+                )
+                mask_block = np.array(source_masks[offset:end], copy=True)
+                visible[row_start + offset: row_start + end, :tokens].copy_(
+                    torch.from_numpy(mask_block).to(device=device, dtype=torch.bool)
+                )
+        return features, visible
+
     def gather(
         self,
         *,

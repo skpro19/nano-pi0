@@ -36,7 +36,7 @@ DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
-VLM_FEATURE_CACHE_KEYS = ("enabled", "directory", "shard_rows")
+VLM_FEATURE_CACHE_KEYS = ("enabled", "directory", "shard_rows", "gpu_resident")
 ROLLOUT_KEYS = (
     "enabled",
     "every_n_steps",
@@ -171,6 +171,8 @@ def validate_config(config):
         raise ValueError("vlm_feature_cache.directory must be a non-empty string")
     if type(feature_cache["shard_rows"]) is not int or feature_cache["shard_rows"] < 1:
         raise ValueError("vlm_feature_cache.shard_rows must be a positive integer")
+    if not isinstance(feature_cache["gpu_resident"], bool):
+        raise ValueError("vlm_feature_cache.gpu_resident must be a boolean")
 
     validation = config["validation"]
     if not isinstance(validation["enabled"], bool):

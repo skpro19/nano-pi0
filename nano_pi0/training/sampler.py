@@ -44,6 +44,36 @@ class ResumableShuffledSampler(Sampler[int]):
         return iter(order[start_index:])
 
 
+def prepare_index_batches(
+    *,
+    sampler: ResumableShuffledSampler,
+    batch_size: int,
+    drop_last: bool,
+    global_step: int):
+    """Yield resumable index batches without constructing tensor batches on CPU."""
+    if not isinstance(sampler, ResumableShuffledSampler):
+        raise TypeError("sampler must be ResumableShuffledSampler")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if not isinstance(drop_last, bool):
+        raise ValueError("drop_last must be a boolean")
+    if type(global_step) is not int or global_step < 0:
+        raise ValueError("global_step must be a non-negative integer")
+    size = len(sampler)
+    batches_per_epoch = (
+        size // batch_size
+        if drop_last
+        else (size + batch_size - 1) // batch_size
+    )
+    if batches_per_epoch == 0:
+        raise ValueError("Training sampler contains no batches")
+    epoch, batch_index = divmod(global_step, batches_per_epoch)
+    # Reuse the existing sampler so epoch order and resume offsets stay identical.
+    sampler.epoch = epoch
+    sampler.start_index = batch_index * batch_size
+    return iter(BatchSampler(sampler, batch_size=batch_size, drop_last=drop_last))
+
+
 def prepare_train_iterator(*, loader: DataLoader, global_step: int):
     """Return an iterator over the current epoch from the next uncompleted batch."""
     if type(global_step) is not int or global_step < 0:

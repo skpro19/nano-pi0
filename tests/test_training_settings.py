@@ -28,6 +28,7 @@ def make_settings(**overrides):
             "enabled": False,
             "directory": "outputs/features",
             "shard_rows": 4096,
+            "gpu_resident": True,
         },
         "num_workers": 0,
         "persistent_workers": False,
@@ -123,6 +124,7 @@ class ConfigTests(unittest.TestCase):
             ("vlm_feature_cache", "enabled"),
             ("vlm_feature_cache", "directory"),
             ("vlm_feature_cache", "shard_rows"),
+            ("vlm_feature_cache", "gpu_resident"),
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "trials_per_task"),
@@ -236,6 +238,8 @@ class ConfigTests(unittest.TestCase):
             ("shard_rows", -1),
             ("shard_rows", True),
             ("shard_rows", 1.5),
+            ("gpu_resident", 1),
+            ("gpu_resident", "true"),
         ):
             features = {**make_settings()["vlm_feature_cache"], key: value}
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):

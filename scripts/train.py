@@ -12,7 +12,7 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from nano_pi0.nano_pi0 import NanoPi0
+from nano_pi0.nano_pi0 import NanoPi0, VlmMetadata
 from nano_pi0.training.checkpoint import CheckpointRun
 from nano_pi0.training.config import (
     CONFIG_PATH,
@@ -26,7 +26,9 @@ from nano_pi0.training.features import (
     dataset_from_loader,
     model_metadata,
 )
+from nano_pi0.training.resident import ResidentData
 from nano_pi0.training.resume import read_training_checkpoint, restore_rng
+from nano_pi0.training.sampler import prepare_index_batches
 from nano_pi0.training.engine import train_step, validate
 from nano_pi0.training.logging import log_summary, tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
@@ -58,19 +60,48 @@ def run_training(*, config, device, resume=None):
     np.random.seed(config["seed"] % (2**32))
     torch.manual_seed(config["seed"])
     train_loader, val_loader, normalizer = build_data(config)
-    model = NanoPi0(vlm_revision=config["vlm"]["revision"], **config["model"]).to(device)
     feature_cache = None
+    resident = None
     if config["vlm_feature_cache"]["enabled"]:
         full_dataset = dataset_from_loader(loader=train_loader)
         feature_cache = FeatureCache.load(
             directory=feature_cache_path(config["vlm_feature_cache"]),
             expected_dataset_digest=dataset_digest(dataset=full_dataset),
-            expected_model=model_metadata(model=model),
         )
+        manifest_model = feature_cache.manifest["model"]
+        if manifest_model["vlm_revision"] != config["vlm"]["revision"]:
+            raise ValueError("Cached features do not match configured vlm.revision")
+        metadata = VlmMetadata(
+            model_path=manifest_model["vlm_id"],
+            revision=manifest_model["vlm_revision"],
+            d_vlm=manifest_model["d_vlm"],
+        )
+        model = NanoPi0(
+            vlm_revision=config["vlm"]["revision"],
+            vlm=metadata,
+            **config["model"],
+        ).to(device)
+        if model_metadata(model=model) != manifest_model:
+            raise ValueError("Cached features do not match model metadata")
+        if config["vlm_feature_cache"]["gpu_resident"]:
+            resident = ResidentData(
+                dataset=full_dataset,
+                cache=feature_cache,
+                normalizer=normalizer,
+                device=device,
+                train_dataset=train_loader.dataset,
+                validation_dataset=val_loader.dataset if val_loader is not None else None,
+            )
         print(
             f"Using feature cache {feature_cache.identity['artifact_id'][:12]} "
             f"({feature_cache.manifest['sample_count']} rows)"
+            + (" on device" if resident is not None else "")
         )
+    else:
+        model = NanoPi0(
+            vlm_revision=config["vlm"]["revision"],
+            **config["model"],
+        ).to(device)
     optimizer = torch.optim.Adam(model.action_expert.parameters(), lr=config["learning_rate"])
     train_metric = EpochMSE(device)
     run = CheckpointRun(
@@ -112,12 +143,28 @@ def run_training(*, config, device, resume=None):
             if tracking is not None:
                 tracking.commit()
             del state
+        pre_normalized = resident is not None
         while run.global_step < config["num_steps"]:
             # Include iterator startup and epoch transitions in the training timing window.
             started = perf_counter()
             if iterator is None or run.global_step % len(train_loader) == 0:
-                iterator = prepare_train_iterator(loader=train_loader, global_step=run.global_step)
-            batch = next(iterator)
+                if resident is not None:
+                    iterator = prepare_index_batches(
+                        sampler=train_loader.sampler,
+                        batch_size=config["batch_size"],
+                        drop_last=config["drop_last"],
+                        global_step=run.global_step,
+                    )
+                else:
+                    iterator = prepare_train_iterator(
+                        loader=train_loader,
+                        global_step=run.global_step,
+                    )
+            next_batch = next(iterator)
+            if resident is not None:
+                batch = resident.train_batch(positions=next_batch)
+            else:
+                batch = next_batch
 
             loss, elements, run.global_step = train_step(
                 model=model,
@@ -129,6 +176,7 @@ def run_training(*, config, device, resume=None):
                 writer=writer,
                 log_interval=log_interval,
                 feature_cache=feature_cache,
+                pre_normalized=pre_normalized,
             )
             train_metric.update(loss=loss, elements=elements)
 
@@ -157,13 +205,19 @@ def run_training(*, config, device, resume=None):
                 train_metric.reset()
                 # Only report validation results computed during this interval.
                 if val_loader is not None and step % validation["every_n_steps"] == 0:
+                    validation_source = (
+                        resident.validation_batches(batch_size=config["batch_size"])
+                        if resident is not None
+                        else val_loader
+                    )
                     val_loss = validate(
                         model=model,
                         normalizer=normalizer,
-                        dataloader=val_loader,
+                        dataloader=validation_source,
                         device=device,
                         seed=config["seed"],
                         feature_cache=feature_cache,
+                        pre_normalized=pre_normalized,
                     )
                 log_summary(
                     writer=writer,
@@ -207,6 +261,9 @@ def _finish_rollout(
     """Score a completed optimizer step from configured tasks, including resume recovery."""
     step = run.global_step
     started = perf_counter()
+    load_vlm = getattr(run.model, "load_vlm", None)
+    if callable(load_vlm):
+        load_vlm()
     task_files = dataset_paths(run.config["dataset"])
     trials = evaluate_rollouts(
         model=run.model, normalizer=run.normalizer, device=device,

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 
 from nano_pi0.inference import predict_action_chunk
-from nano_pi0.nano_pi0 import NanoPi0
+from nano_pi0.nano_pi0 import NanoPi0, VlmMetadata
 from nano_pi0.normalizer import Normalizer
 
 
@@ -38,3 +38,29 @@ class ModelSettingsTests(unittest.TestCase):
             num_action_steps=1,
         )
         self.assertEqual(actions.shape, (1, 3, 7))
+
+    def test_cached_metadata_defers_vlm_loading(self):
+        """Cached training can build the expert without allocating VLM weights."""
+        settings = {
+            "action_chunk_size": 3,
+            "action_expert": {"d_model": 16, "nhead": 2, "num_layers": 1},
+        }
+        class FakeLoadedVlm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model_path = "fake/vlm"
+                self.revision = "rev"
+                self.d_vlm = 11
+
+        metadata = VlmMetadata(model_path="fake/vlm", revision="rev", d_vlm=11)
+        with patch("nano_pi0.nano_pi0.SmolVLM2Wrapper") as wrapper:
+            wrapper.return_value = FakeLoadedVlm()
+            model = NanoPi0(**settings, vlm=metadata)
+            wrapper.assert_not_called()
+            self.assertEqual(model.action_expert.vlm_projection.weight.shape, (16, 11))
+            self.assertEqual(model.vlm.model_path, "fake/vlm")
+            self.assertEqual(model.vlm.revision, "rev")
+            with self.assertRaisesRegex(RuntimeError, "not loaded"):
+                model.encode_observations(instructions=["pick"], cam_obs=())
+            model.load_vlm()
+        wrapper.assert_called_once_with(revision="rev")

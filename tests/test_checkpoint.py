@@ -120,6 +120,7 @@ class CheckpointTests(unittest.TestCase):
                 "enabled": False,
                 "directory": str(self.root / "features"),
                 "shard_rows": 2,
+                "gpu_resident": True,
             },
             "batch_size": 2,
             "shuffle": True,
@@ -345,7 +346,7 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 12)
+        self.assertEqual(state["format_version"], 13)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "rollout_pending",
@@ -368,7 +369,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 12, "config": config}, path)
+            torch.save({"format_version": 13, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 

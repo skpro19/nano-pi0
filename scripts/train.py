@@ -206,3 +206,13 @@ def run_training(*, config, device, resume=None):
                 tensorboard.flush()
             if tracking is not None:
                 tracking.commit()
+
+
+def main(*, argv: list[str] | None = None) -> None:
+    """Launch training with the requested configuration and optional checkpoint."""
+    args = parse_args(argv=argv)
+    train(config_path=args.config, resume=args.resume)
+
+
+if __name__ == "__main__":
+    main()

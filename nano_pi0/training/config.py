@@ -23,7 +23,7 @@ TOP_LEVEL_KEYS = (
     "dataset",
     "model",
     "vlm",
-    "features",
+    "vlm_feature_cache",
     "validation",
     "rollout",
     "checkpoint",
@@ -36,7 +36,7 @@ DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
-FEATURE_KEYS = ("enabled", "directory", "shard_rows")
+VLM_FEATURE_CACHE_KEYS = ("enabled", "directory", "shard_rows")
 ROLLOUT_KEYS = (
     "enabled",
     "every_n_steps",
@@ -81,7 +81,7 @@ def load_config(*, path=CONFIG_PATH):
     _require_exact_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
         ("vlm", VLM_KEYS),
-        ("features", FEATURE_KEYS),
+        ("vlm_feature_cache", VLM_FEATURE_CACHE_KEYS),
         ("validation", VALIDATION_KEYS),
         ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
@@ -164,13 +164,13 @@ def validate_config(config):
     if not isinstance(revision, str) or not revision.strip():
         raise ValueError("vlm.revision must be a non-empty string")
 
-    features = config["features"]
-    if not isinstance(features["enabled"], bool):
-        raise ValueError("features.enabled must be a boolean")
-    if not isinstance(features["directory"], str) or not features["directory"].strip():
-        raise ValueError("features.directory must be a non-empty string")
-    if type(features["shard_rows"]) is not int or features["shard_rows"] < 1:
-        raise ValueError("features.shard_rows must be a positive integer")
+    feature_cache = config["vlm_feature_cache"]
+    if not isinstance(feature_cache["enabled"], bool):
+        raise ValueError("vlm_feature_cache.enabled must be a boolean")
+    if not isinstance(feature_cache["directory"], str) or not feature_cache["directory"].strip():
+        raise ValueError("vlm_feature_cache.directory must be a non-empty string")
+    if type(feature_cache["shard_rows"]) is not int or feature_cache["shard_rows"] < 1:
+        raise ValueError("vlm_feature_cache.shard_rows must be a positive integer")
 
     validation = config["validation"]
     if not isinstance(validation["enabled"], bool):

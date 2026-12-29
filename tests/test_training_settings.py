@@ -24,7 +24,7 @@ def make_settings(**overrides):
             "action_expert": {"d_model": 96, "nhead": 6, "num_layers": 3},
         },
         "vlm": {"revision": "snapshot"},
-        "features": {
+        "vlm_feature_cache": {
             "enabled": False,
             "directory": "outputs/features",
             "shard_rows": 4096,
@@ -120,9 +120,9 @@ class ConfigTests(unittest.TestCase):
             ("model", "action_chunk_size"),
             ("model", "action_expert"),
             ("vlm", "revision"),
-            ("features", "enabled"),
-            ("features", "directory"),
-            ("features", "shard_rows"),
+            ("vlm_feature_cache", "enabled"),
+            ("vlm_feature_cache", "directory"),
+            ("vlm_feature_cache", "shard_rows"),
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "trials_per_task"),
@@ -237,9 +237,9 @@ class ConfigTests(unittest.TestCase):
             ("shard_rows", True),
             ("shard_rows", 1.5),
         ):
-            features = {**make_settings()["features"], key: value}
+            features = {**make_settings()["vlm_feature_cache"], key: value}
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
-                self.load_settings(features=features)
+                self.load_settings(vlm_feature_cache=features)
 
     def test_rollout_steps_are_bounded_by_configured_chunk_size(self):
         """The chunk limit is inclusive and applies even when rollout is disabled."""

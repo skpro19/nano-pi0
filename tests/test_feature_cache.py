@@ -361,7 +361,7 @@ class FeatureCacheTests(unittest.TestCase):
                 "action_expert": {"d_model": 8, "nhead": 2, "num_layers": 1},
             },
             vlm={"revision": "rev-1"},
-            features={
+            vlm_feature_cache={
                 "enabled": True,
                 "directory": str(self.cache_dir),
                 "shard_rows": 2,

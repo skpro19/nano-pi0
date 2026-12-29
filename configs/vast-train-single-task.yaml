@@ -23,7 +23,7 @@ model:
 vlm:
   revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
 
-features:
+vlm_feature_cache:
   enabled: false
   directory: outputs/features
   shard_rows: 4096

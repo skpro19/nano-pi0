@@ -125,15 +125,15 @@ def validate_training_config(*, config_path: Path) -> dict:
         raise Blocked(
             f"Vast runs transfer only {DATASET_PATH}; dataset.root is {config['dataset']['root']!r}"
         )
-    if config["features"]["enabled"]:
+    if config["vlm_feature_cache"]["enabled"]:
         raise Blocked(
             "Vast training does not yet stage or extract feature caches; "
-            "keep features.enabled: false"
+            "keep vlm_feature_cache.enabled: false"
         )
     for label, value in (
         ("checkpoint.save_dir", config["checkpoint"]["save_dir"]),
         ("tensorboard.log_dir", config["tensorboard"]["log_dir"]),
-        ("features.directory", config["features"]["directory"]),
+        ("vlm_feature_cache.directory", config["vlm_feature_cache"]["directory"]),
     ):
         # tmux treats a trailing semicolon as a command separator even with argv.
         if value.endswith(";") or any(char in value for char in "\x00\r\n"):

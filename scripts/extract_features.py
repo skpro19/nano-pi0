@@ -20,7 +20,7 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the training config and optional feature-cache output override."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=CONFIG_PATH)
-    parser.add_argument("--output", type=Path, help="Override features.directory from config")
+    parser.add_argument("--output", type=Path, help="Override vlm_feature_cache.directory from config")
     return parser.parse_args(argv)
 
 
@@ -37,13 +37,13 @@ def main(*, argv: list[str] | None = None):
         **config["model"],
     ).to(device)
     model.eval()
-    output_dir = args.output if args.output is not None else feature_cache_path(config["features"])
+    output_dir = args.output if args.output is not None else feature_cache_path(config["vlm_feature_cache"])
     manifest = extract_feature_cache(
         dataset=dataset,
         model=model,
         output_dir=output_dir,
         batch_size=config["batch_size"],
-        shard_rows=config["features"]["shard_rows"],
+        shard_rows=config["vlm_feature_cache"]["shard_rows"],
         device=device,
     )
     print(

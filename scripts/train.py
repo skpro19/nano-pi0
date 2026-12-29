@@ -60,10 +60,10 @@ def run_training(*, config, device, resume=None):
     train_loader, val_loader, normalizer = build_data(config)
     model = NanoPi0(vlm_revision=config["vlm"]["revision"], **config["model"]).to(device)
     feature_cache = None
-    if config["features"]["enabled"]:
+    if config["vlm_feature_cache"]["enabled"]:
         full_dataset = dataset_from_loader(loader=train_loader)
         feature_cache = FeatureCache.load(
-            directory=feature_cache_path(config["features"]),
+            directory=feature_cache_path(config["vlm_feature_cache"]),
             expected_dataset_digest=dataset_digest(dataset=full_dataset),
             expected_model=model_metadata(model=model),
         )

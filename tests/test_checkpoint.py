@@ -116,7 +116,7 @@ class CheckpointTests(unittest.TestCase):
             "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
-            "features": {
+            "vlm_feature_cache": {
                 "enabled": False,
                 "directory": str(self.root / "features"),
                 "shard_rows": 2,

@@ -43,7 +43,7 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
         "decoder.bias": torch.ones(2) + shift,
     }
     return {
-        "format_version": 11,
+        "format_version": 12,
         "run_id": run_id,
         "global_step": step,
         "val_loss": 0.47,
@@ -64,6 +64,7 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
             "expert": "ActionExpert",
             "heads": 2,
         },
+        "feature_identity": None,
         "action_expert": expert,
         "optimizer": {"state": {}, "param_groups": [{"lr": 0.001}]},
         "normalizer": {

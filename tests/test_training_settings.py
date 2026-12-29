@@ -24,6 +24,11 @@ def make_settings(**overrides):
             "action_expert": {"d_model": 96, "nhead": 6, "num_layers": 3},
         },
         "vlm": {"revision": "snapshot"},
+        "features": {
+            "enabled": False,
+            "directory": "outputs/features",
+            "shard_rows": 4096,
+        },
         "num_workers": 0,
         "persistent_workers": False,
         "shuffle": True,
@@ -115,6 +120,9 @@ class ConfigTests(unittest.TestCase):
             ("model", "action_chunk_size"),
             ("model", "action_expert"),
             ("vlm", "revision"),
+            ("features", "enabled"),
+            ("features", "directory"),
+            ("features", "shard_rows"),
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "trials_per_task"),
@@ -215,6 +223,23 @@ class ConfigTests(unittest.TestCase):
             model["action_expert"].update(d_model=width, nhead=heads)
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, message):
                 self.load_settings(model=model)
+
+    def test_invalid_feature_cache_settings_fail(self):
+        """Feature cache flags, paths and shard sizes must be explicit and valid."""
+        for key, value in (
+            ("enabled", 1),
+            ("enabled", "false"),
+            ("directory", None),
+            ("directory", ""),
+            ("directory", "  "),
+            ("shard_rows", 0),
+            ("shard_rows", -1),
+            ("shard_rows", True),
+            ("shard_rows", 1.5),
+        ):
+            features = {**make_settings()["features"], key: value}
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                self.load_settings(features=features)
 
     def test_rollout_steps_are_bounded_by_configured_chunk_size(self):
         """The chunk limit is inclusive and applies even when rollout is disabled."""

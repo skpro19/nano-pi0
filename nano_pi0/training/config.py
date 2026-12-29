@@ -23,6 +23,7 @@ TOP_LEVEL_KEYS = (
     "dataset",
     "model",
     "vlm",
+    "features",
     "validation",
     "rollout",
     "checkpoint",
@@ -35,6 +36,7 @@ DATASET_KEYS = ("root", "tasks")
 MODEL_KEYS = ("action_chunk_size", "action_expert")
 ACTION_EXPERT_KEYS = ("d_model", "nhead", "num_layers")
 VLM_KEYS = ("revision",)
+FEATURE_KEYS = ("enabled", "directory", "shard_rows")
 ROLLOUT_KEYS = (
     "enabled",
     "every_n_steps",
@@ -79,6 +81,7 @@ def load_config(*, path=CONFIG_PATH):
     _require_exact_keys(mapping=config, keys=TOP_LEVEL_KEYS, scope="training config")
     for section, keys in (
         ("vlm", VLM_KEYS),
+        ("features", FEATURE_KEYS),
         ("validation", VALIDATION_KEYS),
         ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
@@ -106,6 +109,12 @@ def dataset_paths(settings) -> dict[str, Path]:
             raise ValueError(f"dataset.tasks contains duplicate task name: {task}")
         paths[task] = PROJECT_ROOT / root / f"{task}_demo.hdf5"
     return paths
+
+
+def feature_cache_path(settings) -> Path:
+    """Resolve the configured feature-cache directory against the project root."""
+    directory = Path(settings["directory"])
+    return directory if directory.is_absolute() else PROJECT_ROOT / directory
 
 
 def validate_policy_config(config):
@@ -154,6 +163,14 @@ def validate_config(config):
     revision = config["vlm"]["revision"]
     if not isinstance(revision, str) or not revision.strip():
         raise ValueError("vlm.revision must be a non-empty string")
+
+    features = config["features"]
+    if not isinstance(features["enabled"], bool):
+        raise ValueError("features.enabled must be a boolean")
+    if not isinstance(features["directory"], str) or not features["directory"].strip():
+        raise ValueError("features.directory must be a non-empty string")
+    if type(features["shard_rows"]) is not int or features["shard_rows"] < 1:
+        raise ValueError("features.shard_rows must be a positive integer")
 
     validation = config["validation"]
     if not isinstance(validation["enabled"], bool):

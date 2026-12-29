@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 11,
+        "format_version": 12,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
@@ -72,6 +72,7 @@ def _state(*, config, step=9200, shift=0.0):
             "expert": "ActionExpert",
             "heads": config["model"]["action_expert"]["nhead"],
         },
+        "feature_identity": None,
         "action_expert": {
             "decoder.weight": torch.arange(4, dtype=torch.float32).reshape(2, 2) + shift,
             "decoder.bias": torch.ones(2) + shift,

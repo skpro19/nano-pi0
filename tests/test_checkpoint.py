@@ -116,6 +116,11 @@ class CheckpointTests(unittest.TestCase):
             "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
+            "features": {
+                "enabled": False,
+                "directory": str(self.root / "features"),
+                "shard_rows": 2,
+            },
             "batch_size": 2,
             "shuffle": True,
             "drop_last": False,
@@ -336,11 +341,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotIn("step/loss", events.Tags()["scalars"])
 
     def test_reject_old_checkpoint(self):
-        """Reject even a fully populated v10 checkpoint before constructing the policy."""
+        """Reject even a fully populated old checkpoint before constructing the policy."""
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 11)
+        self.assertEqual(state["format_version"], 12)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "rollout_pending",
@@ -350,7 +355,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("batches_in_epoch", "epoch_start_generators"):
             self.assertNotIn(key, state)
         self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
-        state["format_version"] = 10
+        state["format_version"] = 11
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
@@ -358,12 +363,12 @@ class CheckpointTests(unittest.TestCase):
             policy.assert_not_called()
 
     def test_missing_policy_settings(self):
-        """Never substitute defaults for missing v11 model or dataset settings."""
+        """Never substitute defaults for missing model or dataset settings."""
         path = self.root / "incomplete.pt"
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 11, "config": config}, path)
+            torch.save({"format_version": 12, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 

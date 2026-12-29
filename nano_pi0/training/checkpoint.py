@@ -10,8 +10,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 11 allows rollouts without offline validation; v10 added resumable run state.
-FORMAT_VERSION = 11
+# Version 12 adds cached-VLM feature identity and required feature settings.
+FORMAT_VERSION = 12
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",
@@ -19,8 +19,10 @@ REQUIRED_PAYLOAD_KEYS = (
     "model_identity",
     "action_expert",
     "normalizer",
+    "feature_identity",
 )
 MODEL_IDENTITY_KEYS = ("vlm_id", "vlm_revision", "expert", "heads")
+FEATURE_IDENTITY_KEYS = ("artifact_id", "format_version", "dataset_digest", "model")
 NORMALIZER_KEYS = (
     "actions_mean",
     "actions_std",
@@ -68,6 +70,17 @@ def _validate_payload(*, state):
     normalizer = state["normalizer"]
     if not isinstance(normalizer, dict) or not set(NORMALIZER_KEYS) <= normalizer.keys():
         raise ValueError("Invalid checkpoint normalizer")
+    feature_identity = state["feature_identity"]
+    if feature_identity is not None:
+        if (
+            not isinstance(feature_identity, dict)
+            or not set(FEATURE_IDENTITY_KEYS) <= feature_identity.keys()
+            or not isinstance(feature_identity["artifact_id"], str)
+            or not feature_identity["artifact_id"]
+            or not isinstance(feature_identity["dataset_digest"], str)
+            or not isinstance(feature_identity["model"], dict)
+        ):
+            raise ValueError("Invalid checkpoint feature_identity")
 
 
 def _model_identity(model):
@@ -94,6 +107,7 @@ class CheckpointRun:
         train_loader,
         val_loader,
         train_metric,
+        feature_identity=None,
         resume_state=None):
         """Start a fresh run or restore a validated checkpoint before iteration."""
         self.config = config
@@ -108,6 +122,7 @@ class CheckpointRun:
         self.best_success_rate = None
         self.best_success_step = None
         self.rollout_pending = False
+        self.feature_identity = feature_identity
         if not self.settings["enabled"] and resume_state is None:
             return
 
@@ -122,6 +137,8 @@ class CheckpointRun:
             raise ValueError("Incompatible dataset or episode split")
         if state["model_identity"] != self.identity:
             raise ValueError("Incompatible VLM revision or action expert architecture")
+        if state["feature_identity"] != self.feature_identity:
+            raise ValueError("Incompatible cached feature artifact")
         self.model.action_expert.load_state_dict(state["action_expert"], strict=True)
         self.optimizer.load_state_dict(state["optimizer"])
         # Update the existing normalizer so callers holding the original reference see it.
@@ -188,6 +205,7 @@ class CheckpointRun:
             "config": self.config,
             "episode_split": self.split,
             "model_identity": self.identity,
+            "feature_identity": self.feature_identity,
             "action_expert": self.model.action_expert.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "normalizer": self.normalizer.state_dict(),

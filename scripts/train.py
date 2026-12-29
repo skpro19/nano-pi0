@@ -14,8 +14,18 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from nano_pi0.nano_pi0 import NanoPi0
 from nano_pi0.training.checkpoint import CheckpointRun
-from nano_pi0.training.config import CONFIG_PATH, dataset_paths, load_config
-from nano_pi0.training.data import build_data, prepare_train_iterator
+from nano_pi0.training.config import (
+    CONFIG_PATH,
+    dataset_paths,
+    feature_cache_path,
+    load_config,
+)
+from nano_pi0.training.data import build_data, dataset_digest, prepare_train_iterator
+from nano_pi0.training.features import (
+    FeatureCache,
+    dataset_from_loader,
+    model_metadata,
+)
 from nano_pi0.training.resume import read_training_checkpoint, restore_rng
 from nano_pi0.training.engine import train_step, validate
 from nano_pi0.training.logging import log_summary, tensorboard_writer
@@ -49,12 +59,25 @@ def run_training(*, config, device, resume=None):
     torch.manual_seed(config["seed"])
     train_loader, val_loader, normalizer = build_data(config)
     model = NanoPi0(vlm_revision=config["vlm"]["revision"], **config["model"]).to(device)
+    feature_cache = None
+    if config["features"]["enabled"]:
+        full_dataset = dataset_from_loader(loader=train_loader)
+        feature_cache = FeatureCache.load(
+            directory=feature_cache_path(config["features"]),
+            expected_dataset_digest=dataset_digest(dataset=full_dataset),
+            expected_model=model_metadata(model=model),
+        )
+        print(
+            f"Using feature cache {feature_cache.identity['artifact_id'][:12]} "
+            f"({feature_cache.manifest['sample_count']} rows)"
+        )
     optimizer = torch.optim.Adam(model.action_expert.parameters(), lr=config["learning_rate"])
     train_metric = EpochMSE(device)
     run = CheckpointRun(
         config=config,
         optimizer=optimizer,
         train_metric=train_metric,
+        feature_identity=feature_cache.identity if feature_cache is not None else None,
         resume_state=state,
         model=model,
         normalizer=normalizer,
@@ -105,6 +128,7 @@ def run_training(*, config, device, resume=None):
                 global_step=run.global_step,
                 writer=writer,
                 log_interval=log_interval,
+                feature_cache=feature_cache,
             )
             train_metric.update(loss=loss, elements=elements)
 
@@ -139,6 +163,7 @@ def run_training(*, config, device, resume=None):
                         dataloader=val_loader,
                         device=device,
                         seed=config["seed"],
+                        feature_cache=feature_cache,
                     )
                 log_summary(
                     writer=writer,

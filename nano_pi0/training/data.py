@@ -66,6 +66,19 @@ def fit_normalizer(*, dataset, sample_indices):
     )
 
 
+def dataset_digest(*, dataset):
+    """Fingerprint ordering, frame keys, instructions, camera contents and chunk layout."""
+    digest = hashlib.sha256()
+    digest.update(repr((dataset.episode_key, dataset.instructions, dataset.H)).encode())
+    tensors = [dataset.actions_padded, dataset.robot_states, *dataset.cameras.values()]
+    for name in ("t", "actions_offset"):
+        if hasattr(dataset, name):
+            tensors.append(getattr(dataset, name))
+    for tensor in tensors:
+        digest.update(tensor.numpy())
+    return digest.hexdigest()
+
+
 def episode_split(*, train_loader, val_loader):
     """Record episode assignments and fingerprint the loaded data once per run."""
     if val_loader is None:
@@ -76,13 +89,7 @@ def episode_split(*, train_loader, val_loader):
         validation_ids = list(dict.fromkeys(dataset.episode_key[i] for i in val_loader.dataset.indices))
     validation_set = set(validation_ids)
     train_ids = [key for key in dict.fromkeys(dataset.episode_key) if key not in validation_set]
-
-    # Include ordering, camera contents and chunk layout, not just generic demo IDs.
-    digest = hashlib.sha256()
-    digest.update(repr((dataset.episode_key, dataset.instructions, dataset.H)).encode())
-    for tensor in (dataset.actions_padded, dataset.robot_states, *dataset.cameras.values()):
-        digest.update(tensor.numpy())
-    return {"train": train_ids, "validation": validation_ids, "fingerprint": digest.hexdigest()}
+    return {"train": train_ids, "validation": validation_ids, "fingerprint": dataset_digest(dataset=dataset)}
 
 
 def build_dataset(config):

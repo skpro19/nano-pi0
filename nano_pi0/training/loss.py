@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from nano_pi0.constants import CAMERA_OBS_KEYS
+from nano_pi0.training.features import batch_sample_keys
 
 
 def flow_matching_loss(
@@ -12,15 +13,15 @@ def flow_matching_loss(
     normalizer,
     batch,
     device,
-    noise_generator=None):
-    """Compute masked flow-matching velocity loss for one batch."""
+    noise_generator=None,
+    feature_cache=None):
+    """Compute masked flow-matching velocity loss for one online or cached batch."""
     norm_actions_padded, norm_robot_states = normalizer.normalize(
         robot_states=batch["robot_states"],
         actions_padded=batch["actions"],
     )
     norm_actions_padded = norm_actions_padded.to(device)
     norm_robot_states = norm_robot_states.to(device)
-    cam_obs = tuple(batch["cameras"][key].to(device) for key in CAMERA_OBS_KEYS)
     is_padded = batch["is_padded"].to(device)
 
     # Interpolate from noise to actions at one flow time per sample.
@@ -39,14 +40,30 @@ def flow_matching_loss(
     tau_ = tau[:, None, None]
     noisy_actions = (1 - tau_) * noise + tau_ * norm_actions_padded
 
-    inputs = {
-        "is_padded": is_padded,
-        "robot_states": norm_robot_states,
-        "cam_obs": cam_obs,
-        "noisy_actions": noisy_actions,
-        "tau": tau,
-    }
-    velocity = model(instructions=batch["instructions"], **inputs)
+    if feature_cache is None:
+        cam_obs = tuple(batch["cameras"][key].to(device) for key in CAMERA_OBS_KEYS)
+        velocity = model(
+            instructions=batch["instructions"],
+            is_padded=is_padded,
+            robot_states=norm_robot_states,
+            cam_obs=cam_obs,
+            noisy_actions=noisy_actions,
+            tau=tau,
+        )
+    else:
+        vlm_tokens, vlm_key_padding_mask = feature_cache.gather(
+            keys=batch_sample_keys(batch=batch),
+            device=device,
+            dtype=model.action_expert.vlm_projection.weight.dtype,
+        )
+        velocity = model.action_expert(
+            is_padded=is_padded,
+            vlm_tokens=vlm_tokens,
+            vlm_key_padding_mask=vlm_key_padding_mask,
+            robot_states=norm_robot_states,
+            noisy_actions=noisy_actions,
+            tau=tau,
+        )
     # True means padding for attention; invert it to select real targets.
     valid_mask = ~is_padded
     prediction = velocity[valid_mask]

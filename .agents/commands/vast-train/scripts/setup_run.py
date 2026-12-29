@@ -185,6 +185,34 @@ def verify_vlm(*, journal: Journal, run: dict, revision: str) -> None:
                 description="Download and verify pinned SmolVLM2 snapshot")
 
 
+def prepare_features(*, journal: Journal, run: dict, config: dict, log_path: Path) -> None:
+    """Extract and verify the frozen-VLM feature cache on the instance before launch."""
+    if not config.get("vlm_feature_cache", {}).get("enabled", False):
+        return
+    directory = config["vlm_feature_cache"]["directory"]
+    script = (
+        "set -euo pipefail\n"
+        "cd /workspace/nano-pi0\n"
+        "set -a\n"
+        "source .vast-train/hf.env\n"
+        "set +a\n"
+        "export HF_TOKEN\n"
+        "export HF_HUB_OFFLINE=1\n"
+        "/root/.local/bin/uv run --locked python scripts/extract_features.py "
+        "--config /workspace/nano-pi0/.vast-train/train-config.yaml\n"
+        "/root/.local/bin/uv run --locked python scripts/verify_features.py "
+        "--config /workspace/nano-pi0/.vast-train/train-config.yaml\n"
+    )
+    journal.run(
+        args=ssh_args(run=run, command="bash -s"),
+        input_text=script,
+        timeout=7200,
+        log_path=log_path,
+        sensitive=True,
+        description=f"Extract and verify frozen-VLM feature cache at {directory}",
+    )
+
+
 REMOTE_RESUME_CHECKPOINT = "/workspace/nano-pi0/.vast-train/resume.pt"
 
 
@@ -331,6 +359,8 @@ def setup(
                     description='Verify evaluation policy SHA-256')
     prepare_dataset(journal=journal, run=run, directory=journal.directory, config=config)
     verify_vlm(journal=journal, run=run, revision=config["vlm"]["revision"])
+    if not evaluation_only and not dataloader_suite:
+        prepare_features(journal=journal, run=run, config=config, log_path=log_path)
     state["lease"] = allocate_lease(journal=journal, run=run)
     save()
     values = {

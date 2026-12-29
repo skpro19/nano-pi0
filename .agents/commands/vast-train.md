@@ -20,9 +20,14 @@ Supported training configs must satisfy the current strict schema:
 
 - `checkpoint.enabled: true`; retired `checkpoint.save_best` must be absent.
 - `vlm_feature_cache` is required with `enabled`, `directory`, `shard_rows` and
-  `gpu_resident`. Vast currently requires `vlm_feature_cache.enabled: false`:
-  remote extraction/upload staging is not implemented, so the driver blocks it
-  before rental. `gpu_resident` is harmless while caching is disabled.
+  `gpu_resident`. Vast training supports `enabled: true` by extracting the cache
+  remotely on the instance during setup after dataset and VLM verification, then
+  verifying the manifest, shard checksums and model/dataset identity before launch.
+  The configured `directory` must be a safe project-relative path outside
+  `.vast-train`. Extraction adds setup/rental time proportional to the dataset
+  (about 23.8k observations) and is repeated per fresh rental; cross-rental cache
+  reuse is not implemented. `gpu_resident: true` then materializes the verified
+  cache on device for training.
 - `validation` and `rollout` sections remain required by the strict config parser,
   but training does not compute validation loss or run LIBERO rollouts. The saved
   rollout settings are available to the separate offline evaluator.
@@ -49,7 +54,8 @@ entrypoint.
 
 `--plan` validates and snapshots without Vast/AWS calls (including resume
 downloads). Otherwise run in the foreground with a bounded setup timeout (allow
-3 hours for slow data transfers).
+3 hours for slow data transfers; feature-cache extraction gets its own 2-hour
+remote setup timeout before launch).
 Do not suppress stdout/stderr. Report stage and attempt progress when available.
 A named heartbeat is a wait, not a failure. Never launch a second driver to check
 on a slow one.
@@ -79,11 +85,14 @@ on a slow one.
   operations. Keep the local host running for supervision and forwarding.
 - Require pinned CUDA/EGL/LIBERO setup, private credential transfer, dataset
   size/SHA-256 verification via `s3://nano-pi0/datasets/libero_spatial/`, and
-  verified pinned SmolVLM2 prefetch before launch. Configs with a rollout section
-  enabled still trigger official LIBERO `.pruned_init` state verification during
-  dataset setup; current training does not use those rollouts, while dedicated
-  evaluation/benchmark workflows do. Disable rollout in a pure training config if
-  those simulator assets are intentionally absent.
+  verified pinned SmolVLM2 prefetch before launch. When
+  `vlm_feature_cache.enabled: true`, setup runs `scripts/extract_features.py` on
+  the instance with offline HF cache and then `scripts/verify_features.py`; any
+  extraction, checksum or identity failure blocks launch. Configs with a rollout
+  section enabled still trigger official LIBERO `.pruned_init` state verification
+  during dataset setup; current training does not use those rollouts, while
+  dedicated evaluation/benchmark workflows do. Disable rollout in a pure training
+  config if those simulator assets are intentionally absent.
 - W&B-enabled training requires `WANDB_API_KEY` in the local environment or `.env`.
   Never print the key or put it in a training config.
 - Training is checkpoint production only. It performs optimizer updates, logs

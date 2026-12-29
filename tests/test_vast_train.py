@@ -110,6 +110,21 @@ class PlanCoreTest(unittest.TestCase):
             with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
                 workflow.validate_training_config(config_path=config)
 
+    def test_feature_cache_extraction_config_is_accepted_on_vast(self):
+        """Example feature cache configs pass pre-rental validation for on-instance extraction."""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "train.yaml"
+            settings = yaml.safe_load((PROJECT / "configs/train.yaml").read_text())
+            settings["vlm_feature_cache"] = {
+                "enabled": True,
+                "directory": "outputs/features",
+                "shard_rows": 4096,
+                "gpu_resident": True,
+            }
+            path.write_text(yaml.safe_dump(settings))
+            config = workflow.validate_training_config(config_path=path)
+        self.assertTrue(config["vlm_feature_cache"]["enabled"])
+
     def test_retired_rollout_benchmark_is_blocked_before_rental(self):
         """The old training-loop benchmark cannot rent a machine after scoring removal."""
         config = PROJECT / "configs/benchmark-rollouts.yaml"
@@ -653,6 +668,40 @@ printf 'STATUS=%s' "$CLEANUP_STATUS"
         wrong_root = {"dataset": {"root": "datasets/other", "tasks": ["task"]}}
         with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
             provision.validate_local_dataset(wrong_root)
+
+    def test_prepare_features_extracts_and_verifies_on_instance(self):
+        """Enabled feature caches are extracted and verified remotely before launch."""
+        journal = mock.Mock()
+        run = {"host": "h", "port": 22, "known_hosts": "/tmp/hosts"}
+        config = {
+            "vlm_feature_cache": {
+                "enabled": True,
+                "directory": "outputs/features",
+                "shard_rows": 4096,
+                "gpu_resident": True,
+            }
+        }
+        setup_run.prepare_features(
+            journal=journal,
+            run=run,
+            config=config,
+            log_path=Path("/tmp/setup.log"),
+        )
+        call = journal.run.call_args
+        self.assertEqual(call.kwargs["timeout"], 7200)
+        self.assertIn("scripts/extract_features.py", call.kwargs["input_text"])
+        self.assertIn("scripts/verify_features.py", call.kwargs["input_text"])
+        self.assertIn("HF_HUB_OFFLINE=1", call.kwargs["input_text"])
+        self.assertIn("outputs/features", call.kwargs["description"])
+
+        disabled = mock.Mock()
+        setup_run.prepare_features(
+            journal=disabled,
+            run=run,
+            config={"vlm_feature_cache": {"enabled": False}},
+            log_path=Path("/tmp/setup.log"),
+        )
+        disabled.run.assert_not_called()
 
     def test_setup_rejects_modified_snapshot_digest(self):
         with tempfile.TemporaryDirectory() as temp:

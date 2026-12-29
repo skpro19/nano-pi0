@@ -370,6 +370,39 @@ class FeatureCacheTests(unittest.TestCase):
                 atol=1e-6,
             )
 
+    def test_verify_features_script_binds_cache_to_config(self):
+        """Remote setup validation rechecks dataset digest, shards and VLM revision."""
+        import yaml
+        from scripts import verify_features
+
+        self.extract()
+        config = make_settings(
+            dataset={"root": "unused", "tasks": ["alpha"]},
+            model={
+                "action_chunk_size": 2,
+                "action_expert": {"d_model": 8, "nhead": 2, "num_layers": 1},
+            },
+            vlm={"revision": "rev-1"},
+            vlm_feature_cache={
+                "enabled": True,
+                "directory": str(self.cache_dir),
+                "shard_rows": 2,
+                "gpu_resident": True,
+            },
+        )
+        path = self.root / "verify-config.yaml"
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        with patch.object(verify_features, "build_dataset", return_value=self.dataset):
+            verify_features.main(argv=["--config", str(path)])
+
+        config["vlm"]["revision"] = "wrong-revision"
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        with (
+            patch.object(verify_features, "build_dataset", return_value=self.dataset),
+            self.assertRaisesRegex(ValueError, "vlm.revision"),
+        ):
+            verify_features.main(argv=["--config", str(path)])
+
     def test_cached_training_records_feature_identity_in_checkpoint(self):
         """Training consumes the validated cache and binds the artifact to resume state."""
         self.extract()

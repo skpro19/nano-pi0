@@ -110,6 +110,12 @@ class PlanCoreTest(unittest.TestCase):
             with self.assertRaisesRegex(workflow_common.Blocked, "dataset.root"):
                 workflow.validate_training_config(config_path=config)
 
+    def test_retired_rollout_benchmark_is_blocked_before_rental(self):
+        """The old training-loop benchmark cannot rent a machine after scoring removal."""
+        config = PROJECT / "configs/benchmark-rollouts.yaml"
+        with self.assertRaisesRegex(workflow_common.Blocked, "benchmark-rollouts"):
+            workflow.validate_training_config(config_path=config)
+
     def test_incompatible_benchmark_pins_block_before_local_preflight(self):
         for suite in ("evaluation", "followup"):
             source = PROJECT / f"configs/benchmark-{suite}.yaml"

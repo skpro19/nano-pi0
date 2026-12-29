@@ -193,9 +193,7 @@ def _execute_case(*, config, run_name, case):
 
     original_build_data = train.build_data
     original_writer = train.tensorboard_writer
-    original_validate = train.validate
     original_train_step = train.train_step
-    original_evaluate = train.evaluate_rollouts
     original_save_step = train.CheckpointRun.save_step
 
     def build_data(*args, **kwargs):
@@ -215,15 +213,6 @@ def _execute_case(*, config, run_name, case):
             torch.cuda.synchronize()
             metadata["loop_end"] = time.perf_counter()
 
-    def timed_validate(**kwargs):
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        result = original_validate(**kwargs)
-        torch.cuda.synchronize()
-        timings["validation_s"] += time.perf_counter() - start
-        counts["validation_checks"] += 1
-        return result
-
     def timed_train_step(**kwargs):
         batch = kwargs["batch"]
         step_before = kwargs["global_step"]
@@ -233,18 +222,6 @@ def _execute_case(*, config, run_name, case):
         counts["samples"] += int(batch["actions"].shape[0])
         result = original_train_step(**kwargs)
         counts["updates"] += 1
-        return result
-
-    def timed_evaluate(**kwargs):
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        result = original_evaluate(**kwargs)
-        torch.cuda.synchronize()
-        timings["rollout_s"] += time.perf_counter() - start
-        counts["rollout_rounds"] += 1
-        counts["rollout_trials"] += len(result)
-        counts["rollout_simulator_steps"] += sum(int(trial.get("steps", 0)) for trial in result)
-        counts["rollout_successes"] += sum(1 for trial in result if trial.get("success"))
         return result
 
     def timed_save_step(self, *args, **kwargs):
@@ -260,9 +237,7 @@ def _execute_case(*, config, run_name, case):
     try:
         with patch.object(train, "build_data", build_data), \
                 patch.object(train, "tensorboard_writer", timed_writer), \
-                patch.object(train, "validate", timed_validate), \
                 patch.object(train, "train_step", timed_train_step), \
-                patch.object(train, "evaluate_rollouts", timed_evaluate), \
                 patch.object(train.CheckpointRun, "save_step", timed_save_step):
             train.run_training(config=workload, device=torch.device("cuda"))
             torch.cuda.synchronize()
@@ -273,7 +248,7 @@ def _execute_case(*, config, run_name, case):
         raise RuntimeError("Training loop did not start")
     setup_s = metadata["loop_start"] - start
     loop_wall_s = metadata["loop_end"] - metadata["loop_start"]
-    training_only_s = loop_wall_s - timings["validation_s"] - timings["checkpoint_s"] - timings["rollout_s"]
+    training_only_s = loop_wall_s - timings["checkpoint_s"]
     if training_only_s <= 0 or counts["updates"] != config["steps_per_case"]:
         raise RuntimeError(
             f"Invalid training measurements: training_only_s={training_only_s}, updates={counts['updates']}"
@@ -337,9 +312,9 @@ def _write_report(*, path, analysis, config, protocol):
         f"<p>Commit: <code>{html.escape(str(protocol.get('commit')))}</code> · "
         f"cases: {analysis['complete_cases']}/{analysis['expected_cases']} complete · "
         f"baseline: <code>{analysis['baseline_id']}</code></p>",
-        "<p>Primary ranking: total wall time for 800 optimizer steps, including scheduled "
-        "validation, checkpointing and rollouts. Throughput uses training-only elapsed time "
-        "and actual sample counts.</p>",
+        "<p>Primary ranking: total wall time for 800 optimizer steps, including checkpointing. "
+        "Training-time validation and rollouts are no longer part of the training loop. "
+        "Throughput uses training-only elapsed time and actual sample counts.</p>",
         "<table><thead><tr><th>Case</th><th>Status</th><th>Workers</th><th>Pin</th>"
         "<th>Persist</th><th>Total wall s</th><th>Training s</th><th>Samples/s</th>"
         "<th>Validation s</th><th>Checkpoint s</th><th>Rollout s</th>"

@@ -169,7 +169,8 @@ def run_training(*, config, device, resume=None):
             step = run.global_step
             report = step % report_interval == 0 or step == config["num_steps"]
             checkpoint_enabled = config["checkpoint"]["enabled"]
-            save_due = checkpoint_enabled and report
+            # CheckpointRun publishes step 1 early and otherwise follows the save interval.
+            save_due = checkpoint_enabled and (report or step == 1)
             if writer is not None:
                 log_due = step % log_interval == 0
                 # Finish queued work only at timing boundaries, not on every step.

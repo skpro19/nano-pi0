@@ -228,7 +228,7 @@ def analyze_records(*, records, expected_cases, run_name):
         "complete_cases": len(complete),
         "failed_cases": len(failed),
         "baseline_id": baseline_id,
-        "ranking_metric": "total_wall_s excludes setup and includes validation, checkpointing and rollouts",
+        "ranking_metric": "total_wall_s excludes setup and includes checkpointing; no training-time scoring",
         "ranking": rows,
         "failures": [
             {"id": record.get("id"), "status": record.get("status"), "error": record.get("error")}

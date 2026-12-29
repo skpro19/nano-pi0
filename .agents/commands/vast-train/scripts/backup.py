@@ -163,8 +163,13 @@ def _final_proof(*, latest: Path, config_path: Path, run_name: str) -> dict:
     step = state.get("global_step")
     if type(step) is not int or step != expected or step <= 0:
         raise RuntimeError(f"latest.pt global_step={step!r}, expected {expected}")
+    snapshots = [
+        {"filename": path.name, "sha256": digest(path)}
+        for path in sorted(latest.parent.glob("step_*.pt"))
+        if path.is_file()
+    ]
     return {"run_name": run_name, "global_step": step, "sha256": digest(latest),
-            "config_sha256": digest(config_path)}
+            "config_sha256": digest(config_path), "snapshots": snapshots}
 
 
 def _sync_dataloader(*, config_path: Path, run_name: str,
@@ -1105,7 +1110,40 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         if checksum != proof.get(key):
             result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
             return result
+    snapshots = proof.get("snapshots")
+    if not isinstance(snapshots, list):
+        result["checkpoints"] = "failed: final proof is missing snapshot verifications"
+        return result
+    seen_snapshots = set()
+    for snapshot in snapshots:
+        if not isinstance(snapshot, dict):
+            result["checkpoints"] = "failed: malformed snapshot verification"
+            return result
+        name = snapshot.get("filename")
+        expected = snapshot.get("sha256")
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or not name.startswith("step_")
+            or not name.endswith(".pt")
+            or name in seen_snapshots
+            or not isinstance(expected, str)
+            or len(expected) != 64
+        ):
+            result["checkpoints"] = "failed: malformed snapshot verification"
+            return result
+        seen_snapshots.add(name)
+        try:
+            checksum = _s3_digest(f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/{name}")
+        except (OSError, RuntimeError) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        if checksum != expected:
+            result["checkpoints"] = f"failed: SHA-256 mismatch for snapshot {name}"
+            return result
     result["checkpoints"] = f"verified latest.pt step {expected_step} and train-config.yaml SHA-256"
+    if snapshots:
+        result["checkpoints"] += f" and {len(snapshots)} periodic snapshot SHA-256"
     if verify_baseline:
         result["checkpoints"] += " and baseline.json SHA-256"
     if verify_followup:
@@ -1130,7 +1168,7 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
                 accumulator = EventAccumulator(path, size_guidance={"scalars": 0})
                 accumulator.Reload()
                 tags.update(accumulator.Tags().get("scalars", []))
-            found = sorted(tags & {"train/loss", "step/loss", "rollout/overall/success_rate"})
+            found = sorted(tags & {"train/loss", "step/loss", "train/grad_norm", "perf/train_steps_per_sec"})
             if found:
                 result["tensorboard"] = "verified: " + ", ".join(found)
             else:

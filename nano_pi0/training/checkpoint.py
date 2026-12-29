@@ -158,7 +158,12 @@ class CheckpointRun:
         """Publish an immutable periodic snapshot and update latest.pt."""
         if not self.settings["enabled"]:
             return
-        save_latest = step % self.settings["save_every_n_steps"] == 0 or step == self.config["num_steps"]
+        # Publish step 1 promptly so backup discovery and Vast handoff cannot wait for a slow interval.
+        save_latest = (
+            step == 1
+            or step % self.settings["save_every_n_steps"] == 0
+            or step == self.config["num_steps"]
+        )
         if not save_latest:
             return
 

@@ -1,5 +1,5 @@
 ---
-description: Train or resume Nano Pi 0 on a fresh Vast.ai RTX 4090 with supervised provisioning and S3 backups
+description: Train or resume Nano Pi 0 on a fresh Vast.ai RTX 4090 with supervised provisioning, S3 backups and offline evaluation handoff
 argument-hint: "<config-path> [--resume <run_id>] [--plan] [--branch <name>] [--expected-commit <sha>]"
 ---
 
@@ -11,10 +11,25 @@ Vast/AWS commands. Do not edit Git, substitute revisions, relax gates, add
 ## Invocation
 
 Require an explicit YAML config path. If missing, use the `questionnaire` harness
-tool with one question listing the available `configs/*.yaml` files and allowing
+tool with one question listing the supported `configs/*.yaml` files and allowing
 a custom path. Use the selection, never a default. If unavailable, ask in text.
 Accept only the optional flags in the argument hint; pass each only when
 explicitly supplied. Quote all values. The default branch is `main`.
+
+Supported training configs must satisfy the current strict schema:
+
+- `checkpoint.enabled: true`; retired `checkpoint.save_best` must be absent.
+- `vlm_feature_cache` is required with `enabled`, `directory`, `shard_rows` and
+  `gpu_resident`. Vast currently requires `vlm_feature_cache.enabled: false`:
+  remote extraction/upload staging is not implemented, so the driver blocks it
+  before rental. `gpu_resident` is harmless while caching is disabled.
+- `validation` and `rollout` sections remain required by the strict config parser,
+  but training does not compute validation loss or run LIBERO rollouts. The saved
+  rollout settings are available to the separate offline evaluator.
+- `configs/benchmark-rollouts.yaml` is retired: its training-loop benchmark still
+  targeted removed validation/rollout hooks, so the driver rejects it before
+  rental. Dedicated evaluation, dataloader and follow-up benchmark configs are
+  used only when the operator explicitly names one.
 
 ```bash
 uv run --locked python .agents/commands/vast-train/scripts/workflow.py --config "$CONFIG_PATH"
@@ -24,11 +39,13 @@ Add `--resume <run_id>` only when the operator explicitly requests resuming an
 existing S3 run. Before any rental, the driver validates the safe run ID,
 downloads `s3://nano-pi0/checkpoints/<run_id>/latest.pt` into a private local
 iteration directory, validates it with the current training config, and refuses
-mismatched run/config or already completed checkpoints. It also refuses a run
-with a concurrent or unresolved live writer and uploads the validated checkpoint to
-`/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256 verification before
-launch. The runner auto-detects that file. Resume is not available for
-evaluation or dataloader configs.
+mismatched run/config or already completed checkpoints (checkpoint format 14).
+It also refuses a run with a concurrent or unresolved live writer and uploads the
+validated checkpoint to `/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256
+verification before launch. The runner does not auto-detect that file: launch
+must carry `RESUME_ENABLED=yes` and the staged checkpoint must be nonempty.
+Resume applies only to normal training configs, not any dedicated benchmark
+entrypoint.
 
 `--plan` validates and snapshots without Vast/AWS calls (including resume
 downloads). Otherwise run in the foreground with a bounded setup timeout (allow
@@ -62,29 +79,49 @@ on a slow one.
   operations. Keep the local host running for supervision and forwarding.
 - Require pinned CUDA/EGL/LIBERO setup, private credential transfer, dataset
   size/SHA-256 verification via `s3://nano-pi0/datasets/libero_spatial/`, and
-  verified pinned SmolVLM2 prefetch before launch. For enabled training
-  rollouts, also verify every configured task's official LIBERO `.pruned_init`
-  initial states (50 starts) on the remote checkout before launch.
+  verified pinned SmolVLM2 prefetch before launch. Configs with a rollout section
+  enabled still trigger official LIBERO `.pruned_init` state verification during
+  dataset setup; current training does not use those rollouts, while dedicated
+  evaluation/benchmark workflows do. Disable rollout in a pure training config if
+  those simulator assets are intentionally absent.
 - W&B-enabled training requires `WANDB_API_KEY` in the local environment or `.env`.
   Never print the key or put it in a training config.
-- After durable launch intent **only the training watcher** may destroy, and only
-  after a remote terminal marker. Handoff requires live training, local TensorBoard
-  when enabled, fresh backup heartbeat and sync (≤300s), and live watcher observation.
-  The watcher owns `report.txt`, final sync (≤900s), run/step, S3 SHA-256 checks
-  (including the native W&B transaction when enabled) and any TensorBoard scalar checks.
+- Training is checkpoint production only. It performs optimizer updates, logs
+  training metrics and writes checkpoints; it does **not** compute validation loss,
+  run LIBERO rollouts, keep best scores/`rollout_pending` state, or create
+  `best.pt`/`best_validation.pt`. Each run writes an early `step_00000001.pt`,
+  periodic `step_XXXXXXXX.pt` snapshots at `checkpoint.save_every_n_steps`, the
+  final-step snapshot, and mutable `latest.pt` (checkpoint format 14). Every
+  periodic snapshot is retained, so a 100k run at interval 200 produces about
+  500 snapshots plus `latest.pt` and consumes corresponding remote/S3 disk.
+- Handoff requires live training, local TensorBoard when enabled, fresh backup
+  heartbeat and sync (≤300s), and live watcher observation. The early step-1
+  snapshot exists specifically so checkpoint discovery and handoff do not depend
+  on a large save interval. The watcher owns `report.txt`, final sync (≤900s on
+  successful training), run/step, S3 SHA-256 checks (including the native W&B
+  transaction when enabled) and any TensorBoard scalar checks. Final training
+  proof binds `latest.pt`, `train-config.yaml`, W&B when enabled and every listed
+  `step_XXXXXXXX.pt` snapshot; verification checks their S3 SHA-256 digests.
   Failed success verification retains the rental unless the operator explicitly
   set `DESTROY_ON_BACKUP_FAILURE=yes`.
-
-Training rollouts use the official LIBERO starts, execute 10 open-gripper settle
-steps, and run no final evaluation after training. When offline validation is
-disabled, no validation-loss checkpoint or metric is required.
+- After durable launch intent **only the training watcher** may destroy, and only
+  after a remote terminal marker. Failed training receives a shorter best-effort
+  final-sync window (≤300s) and may be destroyed without verified backup; do not
+  assume the latest recoverable checkpoint was uploaded after a failed or
+  interrupted run.
+- Checkpoint evaluation and selection are separate, explicitly requested offline
+  operations (`scripts/evaluate_checkpoints.py` and `scripts/select_checkpoint.py`),
+  not automatic parts of Vast training. Selection ranks saved checkpoints by
+  overall LIBERO rollout success only, breaking ties by lowest checkpoint step.
 
 ## Response and interruptions
 
 Exit 0 means planned or handed off, **not training success**. For a plan, report
 snapshot and commit. For handoff, report config, run identity, instance ID,
 offer/actual price, pinned commit, TensorBoard URL if enabled, `s3://nano-pi0/checkpoints/<run>/`,
-`s3://nano-pi0/runs/<run>/`, and local log paths. Return without polling training.
+`s3://nano-pi0/runs/<run>/`, and local log paths. State that training produced
+periodic snapshots and `latest.pt` with no best-scoring files; report that
+evaluation/selection must be requested separately. Return without polling training.
 
 On blocked (1), invalid CLI (2), interruption (130), or harness abort, report the
 stage, known rental/cleanup status, and saved iteration directory

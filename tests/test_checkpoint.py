@@ -188,6 +188,7 @@ class CheckpointTests(unittest.TestCase):
             sorted(path.name for path in directory.iterdir()),
             [
                 "latest.pt",
+                "step_00000001.pt",
                 "step_00000003.pt",
                 "step_00000006.pt",
                 "step_00000007.pt",
@@ -275,7 +276,16 @@ class CheckpointTests(unittest.TestCase):
         latest = self.latest()
         self.assertEqual(torch.load(latest, weights_only=True)["global_step"], 5)
         names = sorted(path.name for path in latest.parent.iterdir())
-        self.assertEqual(names, ["latest.pt", "step_00000002.pt", "step_00000004.pt", "step_00000005.pt"])
+        self.assertEqual(
+            names,
+            [
+                "latest.pt",
+                "step_00000001.pt",
+                "step_00000002.pt",
+                "step_00000004.pt",
+                "step_00000005.pt",
+            ],
+        )
 
     def test_reject_old_checkpoint(self):
         """Reject even a fully populated old checkpoint before constructing the policy."""

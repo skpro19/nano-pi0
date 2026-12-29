@@ -110,6 +110,11 @@ def validate_training_config(*, config_path: Path) -> dict:
         config = load_config(path=config_path)
     except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
         raise Blocked(f"Invalid training config: {error}") from error
+    if config_path.read_bytes() == (REPO / "configs" / "benchmark-rollouts.yaml").read_bytes():
+        raise Blocked(
+            "benchmark-rollouts.yaml measures removed training-time validation/rollout hooks; "
+            "it is not supported on Vast"
+        )
     # Remote snapshot verification compares the directory to this literal SHA.
     if not re.fullmatch(r"[0-9a-f]{40}", config["vlm"]["revision"]):
         raise Blocked("vlm.revision must be a full lowercase 40-character commit SHA")

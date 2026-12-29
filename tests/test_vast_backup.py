@@ -364,7 +364,47 @@ fi
         """Return the trusted reference before mutating the fake S3 objects."""
         return {'run_name': 'run', 'global_step': 42,
                 'sha256': hashlib.sha256(self.latest.read_bytes()).hexdigest(),
-                'config_sha256': hashlib.sha256(self.config.read_bytes()).hexdigest()}
+                'config_sha256': hashlib.sha256(self.config.read_bytes()).hexdigest(),
+                'snapshots': []}
+
+    def test_final_proof_binds_periodic_snapshots_and_verify_checks_them(self):
+        """Every step_XXXXXXXX.pt snapshot is hashed in the proof and verified in S3."""
+        self.latest.write_bytes(b"local checkpoint")
+        snapshot = self.latest.parent / "step_00000001.pt"
+        snapshot.write_bytes(b"periodic snapshot")
+        torch = mock.Mock()
+        torch.load.return_value = {"run_id": "run", "global_step": 42}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, "_aws"):
+            backup.sync(config_path=self.config, run_name="run", final_proof=self.proof)
+        proof = json.loads(self.proof.read_text())
+        self.assertEqual(
+            proof["snapshots"],
+            [{"filename": snapshot.name, "sha256": backup.digest(snapshot)}],
+        )
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)), \
+                mock.patch.object(
+                    backup,
+                    "_s3_digest",
+                    side_effect=[
+                        backup.digest(self.config),
+                        backup.digest(self.latest),
+                        "bad",
+                    ],
+                ):
+            result = backup.verify(run_name="run", expected_step=42, proof=proof)
+        self.assertIn("mismatch for snapshot step_00000001.pt", result["checkpoints"])
+        with mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)), \
+                mock.patch.object(
+                    backup,
+                    "_s3_digest",
+                    side_effect=[
+                        backup.digest(self.config),
+                        backup.digest(self.latest),
+                        backup.digest(snapshot),
+                    ],
+                ), mock.patch.object(backup, "_aws", return_value=mock.Mock(returncode=1)):
+            result = backup.verify(run_name="run", expected_step=42, proof=proof)
+        self.assertIn("1 periodic snapshot SHA-256", result["checkpoints"])
 
     def test_disabled_tensorboard_training(self):
         """Require a unique checkpoint run, final proof and both hashes, but no logs."""

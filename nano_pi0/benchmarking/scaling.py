@@ -20,7 +20,7 @@ BLOCK_COUNT = 2
 BLOCK_ORDER_SEED = 0
 WARMUP_STEPS = 10
 EXPECTED_TRIALS = 40
-ACTION_PREFIX_STEPS = 10
+ACTION_PREFIX_STEPS = 20
 
 
 def load_workload(*, checkpoint):
@@ -98,7 +98,7 @@ def _clean(value):
 
 
 def _action_prefix(*, value, steps=ACTION_PREFIX_STEPS):
-    """Keep the first executed ten-by-action-width prefix as nested plain lists."""
+    """Keep the first executed twenty-by-action-width prefix as nested plain lists."""
     if value is None:
         return None
     array = value

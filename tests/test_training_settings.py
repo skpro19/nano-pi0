@@ -42,9 +42,8 @@ def make_settings(**overrides):
         },
         "rollout": {
             "enabled": False,
-            "every_n_steps": 2,
             "trials_per_task": 2,
-            "width": 4,
+            "num_envs": 4,
             "batch_size": 4,
             "execute_action_steps": 1,
             "max_env_steps": 10,
@@ -127,7 +126,7 @@ class ConfigTests(unittest.TestCase):
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "trials_per_task"),
-            ("rollout", "width"),
+            ("rollout", "num_envs"),
             ("rollout", "batch_size"),
             ("checkpoint", "save_dir"),
             ("tensorboard", "enabled"),
@@ -196,10 +195,11 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "save_best"):
             self.load_mapping(settings)
 
-        settings = make_settings()
-        settings["rollout"]["num_episodes"] = 10
-        with self.assertRaisesRegex(ValueError, "num_episodes"):
-            self.load_mapping(settings)
+        for key, value in (("num_episodes", 10), ("width", 4), ("every_n_steps", 2)):
+            settings = make_settings()
+            settings["rollout"][key] = value
+            with self.subTest(section="rollout", key=key), self.assertRaisesRegex(ValueError, key):
+                self.load_mapping(settings)
 
         for section in ("tensorboard", "wandb"):
             settings = make_settings()
@@ -317,9 +317,9 @@ class ConfigTests(unittest.TestCase):
 
         base_rollout = make_settings()["rollout"]
         for key, value in [
-            ("enabled", 1), ("every_n_steps", 0), ("trials_per_task", 0),
+            ("enabled", 1), ("trials_per_task", 0),
             ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
-            ("width", 0), ("width", -1), ("width", 2.5), ("width", True),
+            ("num_envs", 0), ("num_envs", -1), ("num_envs", 2.5), ("num_envs", True),
             ("batch_size", 0), ("batch_size", True),
         ]:
             rollout = {**base_rollout, key: value}
@@ -327,7 +327,7 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     self.load_settings(rollout=rollout)
 
-        rollout = {**base_rollout, "width": 4, "batch_size": 5}
+        rollout = {**base_rollout, "num_envs": 4, "batch_size": 5}
         with self.assertRaisesRegex(ValueError, "rollout.batch_size"):
             self.load_settings(rollout=rollout)
 

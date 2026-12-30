@@ -774,6 +774,8 @@ class DatasetVerificationTests(unittest.TestCase):
         settings = yaml.safe_load((PROJECT / "configs/train.yaml").read_text())
         settings["dataset"] = {"root": str(root), "tasks": tasks}
         settings["model"]["action_chunk_size"] = H
+        # The synthetic dataset uses a shorter horizon than the training preset.
+        settings["rollout"]["execute_action_steps"] = H
         path.write_text(yaml.safe_dump(settings))
         return path
 

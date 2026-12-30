@@ -89,7 +89,7 @@ class RolloutTests(unittest.TestCase):
 
         settings = dict(
             trials_per_task=2, seed=7, execute_action_steps=1, max_env_steps=9,
-            width=4, batch_size=2,
+            num_envs=4, batch_size=2,
         )
         python_state = random.getstate()
         numpy_state = np.random.get_state()
@@ -136,7 +136,7 @@ class RolloutTests(unittest.TestCase):
         task_files = {"pick": Path("pick_demo.hdf5")}
         settings = dict(
             trials_per_task=3, seed=7, execute_action_steps=1, max_env_steps=9,
-            width=16, batch_size=16,
+            num_envs=16, batch_size=16,
         )
         jobs = _rollout_jobs(task_files=task_files, settings=settings)
         opened = []

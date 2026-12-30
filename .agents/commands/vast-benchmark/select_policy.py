@@ -32,8 +32,8 @@ def main():
         path = Path(directory) / 'best.pt'
         backup._aws('s3', 'cp', f's3://nano-pi0/checkpoints/{run}/best.pt', str(path), '--only-show-errors')
         state = read_checkpoint(path)
-        # Older checkpoints predate execution-only width/batch_size settings.
-        rollout_keys = tuple(key for key in config['rollout'] if key not in ('width', 'batch_size'))
+        # Execution parallelism does not change the rollout workload.
+        rollout_keys = tuple(key for key in config['rollout'] if key not in ('num_envs', 'batch_size'))
         if (
             state['run_id'] != run
             or any(state['config'][k] != config[k] for k in ('dataset', 'model', 'vlm'))

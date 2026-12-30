@@ -80,7 +80,7 @@ def _results(*, checkpoints, outcomes_by_checkpoint, base_seeds=(43,), tolerance
                         "success": success,
                         "steps": 10 if success else 300,
                         "exit_reason": "success" if success else "step_limit",
-                        "first_actions": [[0.0] * 7 for _ in range(10)],
+                        "first_actions": [[0.0] * 7 for _ in range(20)],
                         "checkpoint": name,
                         "checkpoint_sha256": entry["sha256"],
                         "base_seed": base_seed,

@@ -36,12 +36,11 @@ validation:
 
 rollout:
   enabled: false  # Training no longer runs rollouts; scoring is offline.
-  every_n_steps: 200
-  width: 16
+  num_envs: 16
   batch_size: 16
   trials_per_task: 10  # Official LIBERO state indices 0–9.
   max_env_steps: 220
-  execute_action_steps: 10
+  execute_action_steps: 20
   seed: 42
 
 checkpoint:

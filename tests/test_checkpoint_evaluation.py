@@ -41,9 +41,8 @@ def make_config(*, seed=42, tensorboard_enabled=False, log_dir="/tmp/tb", wandb_
         "vlm": {"revision": "rev"},
         "rollout": {
             "enabled": False,
-            "every_n_steps": 200,
             "trials_per_task": 2,
-            "width": 4,
+            "num_envs": 4,
             "batch_size": 4,
             "max_env_steps": 20,
             "execute_action_steps": 10,
@@ -62,7 +61,7 @@ def make_config(*, seed=42, tensorboard_enabled=False, log_dir="/tmp/tb", wandb_
 
 def make_checkpoint(*, path: Path, step: int, config=None, model_identity=None):
     state = {
-        "format_version": 14,
+        "format_version": 15,
         "run_id": "train-run",
         "global_step": step,
         "config": config or make_config(),

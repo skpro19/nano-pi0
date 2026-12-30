@@ -23,8 +23,8 @@ class BenchmarkTest(unittest.TestCase):
         expected["rollout"]["max_env_steps"] = 300
         self.assertEqual(config, expected)
         self.assertTrue(config["validation"]["enabled"])
-        for key in ("validation", "rollout"):
-            self.assertEqual(config[key]["every_n_steps"], 200)
+        self.assertEqual(config["validation"]["every_n_steps"], 200)
+        self.assertEqual(config["checkpoint"]["save_every_n_steps"], 200)
 
     def test_measurements(self):
         """Exercise two complete intervals and check nested timing and restoration."""

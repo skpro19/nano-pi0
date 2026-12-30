@@ -406,7 +406,7 @@ class RolloutConfigValidationTests(unittest.TestCase):
                 self.assertFalse(config["rollout"]["enabled"])
                 self.assertEqual(config["rollout"]["max_env_steps"], max_env_steps)
                 self.assertEqual(config["rollout"]["trials_per_task"], trials_per_task)
-                self.assertEqual(config["rollout"]["execute_action_steps"], 10)
+                self.assertEqual(config["rollout"]["execute_action_steps"], 20)
 
 
 class EpochMSETests(unittest.TestCase):

@@ -44,10 +44,9 @@ def _state():
             "model": {"action_chunk_size": 50},
             "rollout": {
                 "enabled": True,
-                "every_n_steps": 200,
                 "trials_per_task": 10,
                 "max_env_steps": 300,
-                "execute_action_steps": 10,
+                "execute_action_steps": 20,
                 "seed": 42,
             },
         },
@@ -88,7 +87,7 @@ def _case(*, block, width, jobs, batch_log, successes, tag=""):
             "success": success,
             "steps": 10 if success else 300,
             "exit_reason": "success" if success else "step_limit",
-            "first_actions": [[0.0] * 7 for _ in range(10)],
+            "first_actions": [[0.0] * 7 for _ in range(20)],
         })
     return {
         "block": block,
@@ -623,7 +622,7 @@ class BatchLogTests(unittest.TestCase):
             results = scaling.rollout_parallel.evaluate_parallel(
                 policy={"device": "cpu"},
                 jobs=jobs,
-                settings={"execute_action_steps": 10, "max_env_steps": 300},
+                settings={"execute_action_steps": 20, "max_env_steps": 300},
                 width=2,
                 batch_size=2,
                 capture_first=True,
@@ -645,12 +644,12 @@ class BatchLogTests(unittest.TestCase):
             for index in range(3)
         ]
         settings = {
-            "execute_action_steps": 10,
+            "execute_action_steps": 20,
             "max_env_steps": 300,
         }
 
         def fake_predict(*, policy, **kwargs):
-            return np.ones((1, 10, 7))
+            return np.ones((1, 20, 7))
 
         def fake_run_episode(*, env, **kwargs):
             rollout.predict_action_chunk(policy={"index": env})

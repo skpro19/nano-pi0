@@ -85,7 +85,7 @@ def _validate_jobs(*, jobs, config):
     if rollout["max_env_steps"] != REQUIRED_MAX_ENV_STEPS:
         raise ValueError("Expected a 300-step episode cap")
     if rollout["execute_action_steps"] != REQUIRED_EXECUTE_ACTION_STEPS:
-        raise ValueError("Expected 10-action executed prefixes")
+        raise ValueError("Expected 20-action executed prefixes")
     if rollout["trials_per_task"] != TRIALS_PER_TASK:
         raise ValueError(f"Expected {TRIALS_PER_TASK} trials per task")
     tasks = config["dataset"]["tasks"]

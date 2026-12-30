@@ -132,7 +132,7 @@ class SustainedTest(unittest.TestCase):
         slots = [Mock() for _ in range(4)]
         for slot in slots:
             slot.recv.side_effect = [("inputs", None), ("done", (True, 1, "success"))] * 10
-        settings = {"execute_action_steps": 10, "max_env_steps": 300}
+        settings = {"execute_action_steps": 20, "max_env_steps": 300}
         with (
             patch.object(sustained, "read_checkpoint", return_value={"global_step": 200}),
             patch.object(sustained, "load_workload", return_value=({"rollout": settings}, {"device": "cpu"}, jobs)),

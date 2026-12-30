@@ -18,7 +18,7 @@ from nano_pi0.training.tracking import wandb_writer
 
 EVALUATION_ROLLOUT_KEYS = (
     "trials_per_task",
-    "width",
+    "num_envs",
     "batch_size",
     "max_env_steps",
     "execute_action_steps",

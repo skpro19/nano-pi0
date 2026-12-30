@@ -34,7 +34,8 @@ def main():
         raise ValueError("Expected the pinned benchmark config")
     config = train.load_config(path=args.config)
     settings = config["rollout"]
-    profile = Baseline(synchronize=torch.cuda.synchronize, interval=settings["every_n_steps"])
+    profile = Baseline(synchronize=torch.cuda.synchronize,
+                       interval=config["checkpoint"]["save_every_n_steps"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     # The baseline instruments in-process episode hooks, so evaluate sequentially.
     with sample_resources() as samples, patch.object(train, "evaluate_rollouts", evaluate_rollouts_sequential), profile.instrument(train):

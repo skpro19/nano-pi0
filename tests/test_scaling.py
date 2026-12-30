@@ -28,10 +28,9 @@ def _config():
     return {
         "rollout": {
             "enabled": True,
-            "every_n_steps": 200,
             "trials_per_task": 10,
             "max_env_steps": 300,
-            "execute_action_steps": 10,
+            "execute_action_steps": 20,
             "seed": 42,
         }
     }
@@ -43,7 +42,7 @@ def _prefix(index, *, offset=0.0):
             offset + index * 0.01 + row * 0.001 + column * 0.0001
             for column in range(7)
         ]
-        for row in range(10)
+        for row in range(20)
     ]
 
 
@@ -376,7 +375,7 @@ class ScalingTests(unittest.TestCase):
                 prefix_calls[0] += 1
             else:
                 value += 100
-            row = [[value + r * 0.01 + c * 0.001 for c in range(7)] for r in range(10)]
+            row = [[value + r * 0.01 + c * 0.001 for c in range(7)] for r in range(20)]
             return [[[*column] for column in row] for _ in range(1)]
 
         def fake_run_episode(*, env, **kwargs):

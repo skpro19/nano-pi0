@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 14,
+        "format_version": 15,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
@@ -56,7 +56,6 @@ def _state(*, config, step=9200, shift=0.0):
             "rollout": {
                 **config["rollout"],
                 "enabled": True,
-                "every_n_steps": 200,
                 "seed": 42,
             },
             "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},
@@ -130,7 +129,7 @@ def _case(*, block, width, jobs, batch_log):
             "success": success,
             "steps": 10 if success else 300,
             "exit_reason": "success" if success else "step_limit",
-            "first_actions": [[0.0] * 7 for _ in range(10)],
+            "first_actions": [[0.0] * 7 for _ in range(20)],
         })
     return {
         "block": block,
@@ -450,7 +449,7 @@ class EvaluationBackupTests(unittest.TestCase):
                         "success": success,
                         "steps": 10 if success else 300,
                         "exit_reason": "success" if success else "step_limit",
-                        "first_actions": [[0.0] * 7 for _ in range(10)],
+                        "first_actions": [[0.0] * 7 for _ in range(20)],
                         "method": method,
                         "block": spec["block"],
                         "checkpoint": spec["checkpoint"],

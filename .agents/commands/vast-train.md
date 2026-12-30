@@ -45,7 +45,7 @@ Add `--resume <run_id>` only when the operator explicitly requests resuming an
 existing S3 run. Before any rental, the driver validates the safe run ID,
 downloads `s3://nano-pi0/checkpoints/<run_id>/latest.pt` into a private local
 iteration directory, validates it with the current training config, and refuses
-mismatched run/config or already completed checkpoints (checkpoint format 14).
+mismatched run/config or already completed checkpoints (checkpoint format 15).
 It also refuses a run with a concurrent or unresolved live writer and uploads the
 validated checkpoint to `/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256
 verification before launch. The runner does not auto-detect that file: launch
@@ -101,7 +101,7 @@ on a slow one.
   run LIBERO rollouts, keep best scores/`rollout_pending` state, or create
   `best.pt`/`best_validation.pt`. Each run writes an early `step_00000001.pt`,
   periodic `step_XXXXXXXX.pt` snapshots at `checkpoint.save_every_n_steps`, the
-  final-step snapshot, and mutable `latest.pt` (checkpoint format 14). Every
+  final-step snapshot, and mutable `latest.pt` (checkpoint format 15). Every
   periodic snapshot is retained, so a 100k run at interval 200 produces about
   500 snapshots plus `latest.pt` and consumes corresponding remote/S3 disk.
 - Handoff requires live training, local TensorBoard when enabled, fresh backup

@@ -95,7 +95,7 @@ class ResumePreparationTest(unittest.TestCase):
 
     def _state(self, **changes):
         state = {
-            "format_version": 14,
+            "format_version": 15,
             "run_id": self.run_id,
             "global_step": 40,
             "config": self.config,

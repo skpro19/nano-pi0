@@ -91,7 +91,7 @@ def evaluate_rollouts(*, model, normalizer, device, task_files, settings):
             policy=_policy(model=model, normalizer=normalizer, device=device),
             jobs=jobs,
             settings=settings,
-            width=settings["width"],
+            width=settings["num_envs"],
             batch_size=settings["batch_size"],
         )
     return _strip_job_fields(trials=trials)

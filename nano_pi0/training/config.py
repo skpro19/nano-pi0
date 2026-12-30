@@ -39,9 +39,8 @@ VLM_KEYS = ("revision",)
 VLM_FEATURE_CACHE_KEYS = ("enabled", "directory", "shard_rows", "gpu_resident")
 ROLLOUT_KEYS = (
     "enabled",
-    "every_n_steps",
     "trials_per_task",
-    "width",
+    "num_envs",
     "batch_size",
     "max_env_steps",
     "execute_action_steps",
@@ -196,9 +195,8 @@ def validate_config(config):
     if not isinstance(rollout["enabled"], bool):
         raise ValueError("rollout.enabled must be a boolean")
     for key in (
-        "every_n_steps",
         "trials_per_task",
-        "width",
+        "num_envs",
         "batch_size",
         "max_env_steps",
         "execute_action_steps",
@@ -207,8 +205,8 @@ def validate_config(config):
             raise ValueError(f"rollout.{key} must be a positive integer")
     if rollout["enabled"] and rollout["trials_per_task"] > BENCHMARK_STATES:
         raise ValueError(f"rollout.trials_per_task must not exceed {BENCHMARK_STATES}")
-    if rollout["batch_size"] > rollout["width"]:
-        raise ValueError("rollout.batch_size must not exceed rollout.width")
+    if rollout["batch_size"] > rollout["num_envs"]:
+        raise ValueError("rollout.batch_size must not exceed rollout.num_envs")
     if rollout["execute_action_steps"] > chunk_size:
         raise ValueError("rollout.execute_action_steps exceeds model.action_chunk_size")
     if type(rollout["seed"]) is not int:

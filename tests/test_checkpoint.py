@@ -116,7 +116,7 @@ class CheckpointTests(unittest.TestCase):
                 "action_chunk_size": 1,
                 "action_expert": {"d_model": 2, "nhead": 1, "num_layers": 1},
             },
-            "rollout": {"enabled": False},
+            "rollout": {"enabled": False, "num_evaluations": 2},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
             "vlm_feature_cache": {
@@ -195,7 +195,7 @@ class CheckpointTests(unittest.TestCase):
             ],
         )
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 15)
+        self.assertEqual(state["format_version"], 16)
         self.assertEqual(state["global_step"], 7)
         self.assertTrue(state["completed"])
         for removed in (
@@ -317,7 +317,7 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 15)
+        self.assertEqual(state["format_version"], 16)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "train_loss",
@@ -327,7 +327,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("batches_in_epoch", "epoch_start_generators", "rollout_pending"):
             self.assertNotIn(key, state)
         self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
-        state["format_version"] = 14
+        state["format_version"] = 15
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
@@ -340,7 +340,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 15, "config": config}, path)
+            torch.save({"format_version": 16, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 
@@ -481,7 +481,7 @@ class CheckpointTests(unittest.TestCase):
         bad_path = self.root / "bad.pt"
         cases = []
         old_format = dict(complete)
-        old_format["format_version"] = 14
+        old_format["format_version"] = 15
         cases.append((old_format, "format_version"))
         missing_optimizer = dict(complete)
         del missing_optimizer["optimizer"]

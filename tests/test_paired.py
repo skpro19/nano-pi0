@@ -44,6 +44,7 @@ def _state():
             "model": {"action_chunk_size": 50},
             "rollout": {
                 "enabled": True,
+                "num_evaluations": 20,
                 "trials_per_task": 10,
                 "max_env_steps": 300,
                 "execute_action_steps": 20,

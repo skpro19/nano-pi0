@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 15,
+        "format_version": 16,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
@@ -56,6 +56,7 @@ def _state(*, config, step=9200, shift=0.0):
             "rollout": {
                 **config["rollout"],
                 "enabled": True,
+                "num_evaluations": 20,
                 "seed": 42,
             },
             "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},

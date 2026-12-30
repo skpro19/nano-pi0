@@ -20,6 +20,7 @@ def _config():
         "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},
         "rollout": {
             "enabled": True,
+            "num_evaluations": 2,
             "trials_per_task": 3,
             "seed": 7,
         },

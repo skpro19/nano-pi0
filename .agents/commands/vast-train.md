@@ -31,8 +31,8 @@ Supported training configs must satisfy the current strict schema:
 - `validation` and `rollout` remain required. Validation controls the dataset split,
   not scoring. With `rollout.enabled: true` (including `configs/vast-train.yaml`),
   the same rental evaluates saved snapshots after optimization and checkpoint
-  backup verification. Budget for this additional time: 100k steps at interval
-  200 with four tasks and ten trials per task schedules 20,000 episodes.
+  backup verification. `rollout.num_evaluations: 20` caps evaluation at 20
+  checkpoints (800 episodes with four tasks and ten trials per task).
 - `configs/benchmark-rollouts.yaml` is retired: its training-loop benchmark still
   targeted removed validation/rollout hooks, so the driver rejects it before
   rental. Dedicated evaluation, dataloader and follow-up benchmark configs are
@@ -46,7 +46,7 @@ Add `--resume <run_id>` only when the operator explicitly requests resuming an
 existing S3 run. Before any rental, the driver validates the safe run ID,
 downloads `s3://nano-pi0/checkpoints/<run_id>/latest.pt` into a private local
 iteration directory, validates it with the current training config, and refuses
-mismatched run/config or already completed checkpoints (checkpoint format 15).
+mismatched run/config or already completed checkpoints (checkpoint format 16).
 It also refuses a run with a concurrent or unresolved live writer and uploads the
 validated checkpoint to `/workspace/nano-pi0/.vast-train/resume.pt` with SHA-256
 verification before launch. The runner does not auto-detect that file: launch
@@ -100,7 +100,7 @@ on a slow one.
   run LIBERO rollouts, keep best scores/`rollout_pending` state, or create
   `best.pt`/`best_validation.pt`. Each run writes an early `step_00000001.pt`,
   periodic `step_XXXXXXXX.pt` snapshots at `checkpoint.save_every_n_steps`, the
-  final-step snapshot, and mutable `latest.pt` (checkpoint format 15). Every
+  final-step snapshot, and mutable `latest.pt` (checkpoint format 16). Every
   periodic snapshot is retained, so a 100k run at interval 200 produces about
   500 snapshots plus `latest.pt` and consumes corresponding remote/S3 disk.
 - Handoff requires live training, local TensorBoard when enabled, fresh backup
@@ -120,8 +120,10 @@ on a slow one.
   interrupted run.
 - With automatic evaluation enabled, the trainer waits for independent S3 verification
   of the training config, latest and all local step snapshots. Then it evaluates
-  local step snapshots in order, skipping the early step-1 safety save unless due
-  or final. A resumed rental scores only snapshots present on that rental. The
+  up to `rollout.num_evaluations` local snapshots, skipping the early step-1
+  safety save unless due or final. It splits eligible saves in order into
+  near-equal groups and scores the last of each, always including the final save.
+  A resumed rental scores only snapshots present on that rental. The
   original run logs `rollout/overall/success_rate` and `rollout/<task>/success_rate`
   by `global_step` to enabled writers. Results and `best_checkpoint.json` sync to
   `s3://nano-pi0/runs/<run>/evaluation/`. Highest success wins, earliest step breaks

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from nano_pi0.checkpoint_selection import select_checkpoint
+from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
 from nano_pi0.constants import BENCHMARK_STATES
 from nano_pi0.training.config import ROLLOUT_KEYS, dataset_paths
 from workflow_common import digest
@@ -32,7 +32,9 @@ def _evaluated_snapshots(*, proof: dict, config: dict) -> list[dict]:
         snapshots.append({**snapshot, 'step': step, 'checkpoint_run_id': proof['run_name']})
     if not snapshots or snapshots[-1]['step'] != final:
         raise ValueError('Missing final evaluation snapshot')
-    return snapshots
+    return evaluation_snapshots(
+        snapshots=snapshots, num_evaluations=config['rollout']['num_evaluations']
+    )
 
 
 def _same_json(left, right) -> bool:
@@ -77,7 +79,12 @@ def _validate_reports(*, source: Path, proof: dict, config: dict) -> None:
     if not _same_json(best, selection):
         raise ValueError('Best checkpoint does not match results ranking')
     tasks = dataset_paths(config['dataset'])
-    protocol = {key: config['rollout'][key] for key in ROLLOUT_KEYS if key != 'enabled'}
+    # num_evaluations budgets post-training evaluation and is not part of the rollout trial protocol.
+    protocol = {
+        key: config['rollout'][key]
+        for key in ROLLOUT_KEYS
+        if key not in ('enabled', 'num_evaluations')
+    }
     if results['run_id'] != proof['run_name'] or not _same_json(results['protocol'], protocol):
         raise ValueError('Wrong evaluation run or protocol')
 

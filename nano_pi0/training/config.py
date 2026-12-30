@@ -39,6 +39,7 @@ VLM_KEYS = ("revision",)
 VLM_FEATURE_CACHE_KEYS = ("enabled", "directory", "shard_rows", "gpu_resident")
 ROLLOUT_KEYS = (
     "enabled",
+    "num_evaluations",
     "trials_per_task",
     "num_envs",
     "batch_size",
@@ -195,6 +196,7 @@ def validate_config(config):
     if not isinstance(rollout["enabled"], bool):
         raise ValueError("rollout.enabled must be a boolean")
     for key in (
+        "num_evaluations",
         "trials_per_task",
         "num_envs",
         "batch_size",

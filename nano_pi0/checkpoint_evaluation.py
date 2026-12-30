@@ -12,7 +12,7 @@ from time import perf_counter
 
 import torch
 
-from nano_pi0.checkpoint_selection import select_checkpoint
+from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
 from nano_pi0.inference import load_policy
 from nano_pi0.training.checkpoint import read_checkpoint
 from nano_pi0.training.config import PROJECT_ROOT
@@ -315,7 +315,7 @@ def evaluate_checkpoints(
 
 
 def _training_run_checkpoint_paths(*, config: dict, run_id: str):
-    """Validate and return saved step snapshots for one completed training run."""
+    """Select and validate the budgeted snapshots for one completed training run."""
     _validate_run_id(run_id=run_id)
     settings = config["checkpoint"]
     num_steps = config["num_steps"]
@@ -329,6 +329,8 @@ def _training_run_checkpoint_paths(*, config: dict, run_id: str):
         if match is None or not path.is_file():
             continue
         step = int(match.group(1))
+        if not 1 <= step <= num_steps:
+            raise ValueError(f"Checkpoint {path.name} step {step} is outside 1..{num_steps}")
         # CheckpointRun always publishes step 1 early; only score it when due by cadence or final.
         if step == 1 and 1 % interval != 0 and step != num_steps:
             continue
@@ -337,14 +339,16 @@ def _training_run_checkpoint_paths(*, config: dict, run_id: str):
     if not any(step == num_steps for step, _ in candidates):
         raise ValueError(f"Missing final checkpoint for step {num_steps} in {checkpoint_dir}")
     paths = []
-    for step, path in candidates:
+    # Apply the budget before reading any large checkpoint payloads.
+    selected = evaluation_snapshots(
+        snapshots=candidates, num_evaluations=config["rollout"]["num_evaluations"]
+    )
+    for step, path in selected:
         state = read_checkpoint(path)
         if state.get("run_id") != run_id:
             raise ValueError(
                 f"Checkpoint {path.name} belongs to run {state.get('run_id')!r}, expected {run_id!r}"
             )
-        if not 1 <= step <= num_steps:
-            raise ValueError(f"Checkpoint {path.name} step {step} is outside 1..{num_steps}")
         if state.get("global_step") != step:
             raise ValueError(
                 f"Checkpoint {path.name} global_step {state.get('global_step')!r} does not match {step}"

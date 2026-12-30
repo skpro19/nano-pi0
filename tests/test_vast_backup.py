@@ -476,7 +476,7 @@ fi
         self.assertIn("train/loss", result["tensorboard"])
         self.assertNotIn("val", result["tensorboard"])
 
-    def _write_rollout_config(self, *, tensorboard=False, steps=42, interval=21):
+    def _write_rollout_config(self, *, tensorboard=False, steps=42, interval=21, budget=2):
         """Write a minimal regular training config with automatic evaluation enabled."""
         self.config.write_text(
             f'num_steps: {steps}\ncheckpoint:\n  save_dir: {self.root}/checkpoints\n'
@@ -484,7 +484,7 @@ fi
             f'tensorboard:\n  enabled: {str(tensorboard).lower()}\n  log_dir: {self.root}/runs\n'
             'wandb:\n  enabled: false\n'
             'dataset:\n  root: datasets/libero_spatial\n  tasks: [task_a, task_b]\n'
-            'rollout:\n  enabled: true\n  trials_per_task: 2\n  seed: 42\n'
+            f'rollout:\n  enabled: true\n  num_evaluations: {budget}\n  trials_per_task: 2\n  seed: 42\n'
             '  num_envs: 2\n  batch_size: 2\n  max_env_steps: 20\n  execute_action_steps: 5\n'
         )
 
@@ -632,6 +632,22 @@ fi
         self.assertEqual(len(evaluation['checkpoints_sha256']), 64)
         self.assertEqual(len(proof['snapshots']), 3)  # Includes the unscored safety save.
 
+    def test_budget_limits_evaluation_but_not_snapshot_backup(self):
+        """Verify both scored checkpoints while retaining all four scheduled saves."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config(steps=40, interval=10, budget=2)
+        self.latest.write_bytes(b'local checkpoint')
+        self._write_evaluation_fixture(steps=(20, 40))
+        for step in (10, 30):
+            (self.latest.parent / f'step_{step:08d}.pt').write_bytes(b'unscored')
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 40}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws'):
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+        proof = json.loads(self.proof.read_text())
+        self.assertIn('evaluation', proof)
+        self.assertEqual(len(proof['snapshots']), 5)
+
     def test_single_step_evaluation_includes_the_safety_save(self):
         """Step one is evaluated when it is final even if not scheduled."""
         self.enterContext(mock.patch.object(backup, 'REPO', self.root))
@@ -647,7 +663,7 @@ fi
     def test_large_evaluation_uses_one_transfer_and_compact_proof(self):
         """Keep 500 snapshots plus their evaluation below Linux's per-argument limit."""
         self.enterContext(mock.patch.object(backup, 'REPO', self.root))
-        self._write_rollout_config(steps=500, interval=1)
+        self._write_rollout_config(steps=500, interval=1, budget=500)
         self.latest.write_bytes(b'local checkpoint')
         output, _ = self._write_evaluation_fixture(steps=range(1, 501))
         torch = mock.Mock()

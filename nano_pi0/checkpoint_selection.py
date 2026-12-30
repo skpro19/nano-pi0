@@ -5,6 +5,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+def evaluation_snapshots(*, snapshots: list, num_evaluations: int) -> list:
+    """Divide ordered snapshots into near-equal groups and take each group's last save."""
+    if type(num_evaluations) is not int or num_evaluations < 1:
+        raise ValueError("rollout.num_evaluations must be a positive integer")
+    count = min(num_evaluations, len(snapshots))
+    return [snapshots[i * len(snapshots) // count - 1] for i in range(1, count + 1)]
+
+
 def _checkpoint_scores(*, record: dict) -> dict:
     """Validate and flatten one checkpoint's overall and per-task scores."""
     summary = record.get("summary")

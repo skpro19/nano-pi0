@@ -9,8 +9,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 15 stores rollout.num_envs and drops the rollout scheduling interval.
-FORMAT_VERSION = 15
+# Version 16 requires rollout.num_evaluations in the saved training config.
+FORMAT_VERSION = 16
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",

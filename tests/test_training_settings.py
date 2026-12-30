@@ -42,6 +42,7 @@ def make_settings(**overrides):
         },
         "rollout": {
             "enabled": False,
+            "num_evaluations": 2,
             "trials_per_task": 2,
             "num_envs": 4,
             "batch_size": 4,
@@ -125,6 +126,7 @@ class ConfigTests(unittest.TestCase):
             ("vlm_feature_cache", "gpu_resident"),
             ("validation", "fraction"),
             ("rollout", "seed"),
+            ("rollout", "num_evaluations"),
             ("rollout", "trials_per_task"),
             ("rollout", "num_envs"),
             ("rollout", "batch_size"),
@@ -326,6 +328,7 @@ class ConfigTests(unittest.TestCase):
         base_rollout = make_settings()["rollout"]
         for key, value in [
             ("enabled", 1), ("trials_per_task", 0),
+            ("num_evaluations", 0), ("num_evaluations", True), ("num_evaluations", 1.5),
             ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
             ("num_envs", 0), ("num_envs", -1), ("num_envs", 2.5), ("num_envs", True),
             ("batch_size", 0), ("batch_size", True),

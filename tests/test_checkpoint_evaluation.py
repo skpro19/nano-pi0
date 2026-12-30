@@ -49,6 +49,7 @@ def make_config(
         "vlm": {"revision": "rev"},
         "rollout": {
             "enabled": False,
+            "num_evaluations": 20,
             "trials_per_task": 2,
             "num_envs": 4,
             "batch_size": 4,
@@ -76,7 +77,7 @@ def make_checkpoint(
     run_id="train-run",
     completed=False):
     state = {
-        "format_version": 15,
+        "format_version": 16,
         "run_id": run_id,
         "global_step": step,
         "config": config or make_config(),
@@ -522,6 +523,26 @@ class CheckpointEvaluationTests(unittest.TestCase):
             [item["step"] for item in final["results"]["checkpoints"]],
             [1],
         )
+
+    def test_auto_evaluation_budgets_before_loading_and_includes_final(self):
+        config = make_config(num_steps=105)
+        config["checkpoint"] = {"save_dir": "checkpoints", "save_every_n_steps": 10}
+        directory = self.root / "checkpoints/budget"
+        directory.mkdir(parents=True)
+        for step in (1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105):
+            (directory / f"step_{step:08d}.pt").touch()
+
+        for budget, expected in [(1, [105]), (3, [30, 70, 105])]:
+            config["rollout"]["num_evaluations"] = budget
+            with (
+                self.subTest(budget=budget),
+                patch.object(checkpoint_evaluation, "PROJECT_ROOT", self.root),
+                patch.object(checkpoint_evaluation, "read_checkpoint") as read,
+            ):
+                read.side_effect = [{"run_id": "budget", "global_step": step} for step in expected]
+                paths = checkpoint_evaluation._training_run_checkpoint_paths(config=config, run_id="budget")
+                self.assertEqual(paths, [directory / f"step_{step:08d}.pt" for step in expected])
+                self.assertEqual(read.call_count, budget)
 
     def test_auto_evaluation_allows_resumed_missing_older_files(self):
         config = make_config()

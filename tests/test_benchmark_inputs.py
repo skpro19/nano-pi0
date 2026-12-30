@@ -28,6 +28,7 @@ def _config():
         "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},
         "rollout": {
             "enabled": True,
+            "num_evaluations": 20,
             "trials_per_task": 10,
             "max_env_steps": 300,
             "execute_action_steps": 20,
@@ -42,7 +43,7 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
         "decoder.bias": torch.ones(2) + shift,
     }
     return {
-        "format_version": 15,
+        "format_version": 16,
         "run_id": run_id,
         "global_step": step,
         "val_loss": 0.47,

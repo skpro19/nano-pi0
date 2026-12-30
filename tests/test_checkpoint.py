@@ -116,7 +116,7 @@ class CheckpointTests(unittest.TestCase):
                 "action_chunk_size": 1,
                 "action_expert": {"d_model": 2, "nhead": 1, "num_layers": 1},
             },
-            "rollout": {"enabled": True},
+            "rollout": {"enabled": False},
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
             "vlm_feature_cache": {
@@ -229,6 +229,31 @@ class CheckpointTests(unittest.TestCase):
         loss = events.Scalars("train/loss")[0].value
         self.assertAlmostEqual(loss, run.log.call_args.args[0]["train/loss"])
         self.assertIs(init.return_value.__exit__.call_args.args[0], RuntimeError)
+
+    def test_post_training_uses_verified_checkpoints_and_open_writers(self):
+        """Score once after the last save and keep the model checkpoint on evaluation failure."""
+        self.config["rollout"]["enabled"] = True
+        self.config["wandb"]["enabled"] = True
+        with (
+            patch.dict("os.environ", NANO_PI0_BACKUP_STATE=str(self.root)),
+            patch("wandb.init") as init,
+            patch("scripts.train.wait_for_training_backup") as barrier,
+            patch("scripts.train.evaluate_training_run") as evaluate,
+        ):
+            def check_evaluation(*, config, run_id, device, tracking, tensorboard):
+                barrier.assert_called_once_with(directory=self.root, run_id=run_id)
+                self.assertEqual(self.latest().parent.name, run_id)
+                self.assertTrue((self.latest().parent / "step_00000003.pt").is_file())
+                self.assertIsNotNone(tensorboard)
+                self.assertIs(tracking.run, init.return_value.__enter__.return_value)
+                raise RuntimeError("evaluation failed")
+
+            evaluate.side_effect = check_evaluation
+            with self.assertRaisesRegex(RuntimeError, "evaluation failed"):
+                self.train(num_steps=3)
+            evaluate.assert_called_once()
+            init.assert_called_once()
+        self.assertTrue(torch.load(self.latest(), weights_only=True)["completed"])
 
     def test_training_never_runs_validation_or_rollouts(self):
         """Scoring settings remain inert during training."""

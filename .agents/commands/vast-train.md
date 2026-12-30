@@ -28,10 +28,11 @@ Supported training configs must satisfy the current strict schema:
   (about 23.8k observations) and is repeated per fresh rental; cross-rental cache
   reuse is not implemented. `gpu_resident: true` then materializes the verified
   cache on device for training.
-- `validation` and `rollout` sections remain required by the strict config parser,
-  but training does not compute validation loss or run LIBERO rollouts. The shipped
-  training presets set `rollout.enabled: false`; the saved rollout settings remain
-  available to the separate offline evaluator.
+- `validation` and `rollout` remain required. Validation controls the dataset split,
+  not scoring. With `rollout.enabled: true` (including `configs/vast-train.yaml`),
+  the same rental evaluates saved snapshots after optimization and checkpoint
+  backup verification. Budget for this additional time: 100k steps at interval
+  200 with four tasks and ten trials per task schedules 20,000 episodes.
 - `configs/benchmark-rollouts.yaml` is retired: its training-loop benchmark still
   targeted removed validation/rollout hooks, so the driver rejects it before
   rental. Dedicated evaluation, dataloader and follow-up benchmark configs are
@@ -91,12 +92,10 @@ on a slow one.
   the instance with offline HF cache and then `scripts/verify_features.py`; any
   extraction, checksum or identity failure blocks launch. Configs with a rollout
   section enabled still trigger official LIBERO `.pruned_init` state verification
-  during dataset setup; current training does not use those rollouts, while
-  dedicated evaluation/benchmark workflows do. Disable rollout in a pure training
-  config if those simulator assets are intentionally absent.
+  during dataset setup. Disable rollout for checkpoint-only training.
 - W&B-enabled training requires `WANDB_API_KEY` in the local environment or `.env`.
   Never print the key or put it in a training config.
-- Training is checkpoint production only. It performs optimizer updates, logs
+- The optimizer loop performs updates, logs
   training metrics and writes checkpoints; it does **not** compute validation loss,
   run LIBERO rollouts, keep best scores/`rollout_pending` state, or create
   `best.pt`/`best_validation.pt`. Each run writes an early `step_00000001.pt`,
@@ -119,10 +118,16 @@ on a slow one.
   final-sync window (≤300s) and may be destroyed without verified backup; do not
   assume the latest recoverable checkpoint was uploaded after a failed or
   interrupted run.
-- Checkpoint evaluation and selection are separate, explicitly requested offline
-  operations (`scripts/evaluate_checkpoints.py` and `scripts/select_checkpoint.py`),
-  not automatic parts of Vast training. Selection ranks saved checkpoints by
-  overall LIBERO rollout success only, breaking ties by lowest checkpoint step.
+- With automatic evaluation enabled, the trainer waits for independent S3 verification
+  of the training config, latest and all local step snapshots. Then it evaluates
+  local step snapshots in order, skipping the early step-1 safety save unless due
+  or final. A resumed rental scores only snapshots present on that rental. The
+  original run logs `rollout/overall/success_rate` and `rollout/<task>/success_rate`
+  by `global_step` to enabled writers. Results and `best_checkpoint.json` sync to
+  `s3://nano-pi0/runs/<run>/evaluation/`. Highest success wins, earliest step breaks
+  ties. The watcher waits for the runner to finish before final verification and
+  cleanup. A failed evaluation does not undo the verified training snapshots.
+  Separate offline evaluation and selection scripts remain available.
 
 ## Response and interruptions
 
@@ -130,8 +135,8 @@ Exit 0 means planned or handed off, **not training success**. For a plan, report
 snapshot and commit. For handoff, report config, run identity, instance ID,
 offer/actual price, pinned commit, TensorBoard URL if enabled, `s3://nano-pi0/checkpoints/<run>/`,
 `s3://nano-pi0/runs/<run>/`, and local log paths. State that training produced
-periodic snapshots and `latest.pt` with no best-scoring files; report that
-evaluation/selection must be requested separately. Return without polling training.
+periodic snapshots and `latest.pt` but no `best.pt`; report whether post-training
+rollout evaluation is scheduled by the config. Return without polling training.
 
 On blocked (1), invalid CLI (2), interruption (130), or harness abort, report the
 stage, known rental/cleanup status, and saved iteration directory

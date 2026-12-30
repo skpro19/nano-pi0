@@ -392,21 +392,21 @@ class RolloutConfigValidationTests(unittest.TestCase):
         self.assertEqual(self.load_mapping(settings)["rollout"]["trials_per_task"], 51)
 
     def test_production_and_smoke_configs_disable_validation_and_bound_rollouts(self):
-        """Training presets disable training-time rollouts while keeping offline evaluation bounds."""
+        """Only the main Vast preset opts into post-training evaluation here."""
         expected = {
-            "train.yaml": (220, 10),
-            "vast-train.yaml": (220, 10),
-            "vast-train-single-task.yaml": (220, 10),
-            "vast-smoke.yaml": (20, 1),
+            "train.yaml": (220, 10, 20),
+            "vast-train.yaml": (220, 10, 10),
+            "vast-train-single-task.yaml": (220, 10, 20),
+            "vast-smoke.yaml": (20, 1, 20),
         }
-        for filename, (max_env_steps, trials_per_task) in expected.items():
+        for filename, (max_env_steps, trials_per_task, execute_action_steps) in expected.items():
             with self.subTest(filename=filename):
                 config = load_config(path=PROJECT_ROOT / "configs" / filename)
                 self.assertFalse(config["validation"]["enabled"])
-                self.assertFalse(config["rollout"]["enabled"])
+                self.assertEqual(config["rollout"]["enabled"], filename == "vast-train.yaml")
                 self.assertEqual(config["rollout"]["max_env_steps"], max_env_steps)
                 self.assertEqual(config["rollout"]["trials_per_task"], trials_per_task)
-                self.assertEqual(config["rollout"]["execute_action_steps"], 20)
+                self.assertEqual(config["rollout"]["execute_action_steps"], execute_action_steps)
 
 
 class EpochMSETests(unittest.TestCase):

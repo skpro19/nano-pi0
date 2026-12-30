@@ -18,6 +18,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import backup
+from nano_pi0.checkpoint_selection import select_checkpoint
 
 
 class BackupTest(unittest.TestCase):
@@ -474,6 +475,376 @@ fi
         self.assertTrue(result["checkpoints"].startswith("verified"), result)
         self.assertIn("train/loss", result["tensorboard"])
         self.assertNotIn("val", result["tensorboard"])
+
+    def _write_rollout_config(self, *, tensorboard=False, steps=42, interval=21):
+        """Write a minimal regular training config with automatic evaluation enabled."""
+        self.config.write_text(
+            f'num_steps: {steps}\ncheckpoint:\n  save_dir: {self.root}/checkpoints\n'
+            f'  save_every_n_steps: {interval}\n'
+            f'tensorboard:\n  enabled: {str(tensorboard).lower()}\n  log_dir: {self.root}/runs\n'
+            'wandb:\n  enabled: false\n'
+            'dataset:\n  root: datasets/libero_spatial\n  tasks: [task_a, task_b]\n'
+            'rollout:\n  enabled: true\n  trials_per_task: 2\n  seed: 42\n'
+            '  num_envs: 2\n  batch_size: 2\n  max_env_steps: 20\n  execute_action_steps: 5\n'
+        )
+
+    def _write_evaluation_fixture(self, *, run_name='run', steps=(21, 42), mutate=None):
+        """Create complete auto-evaluation artifacts matching checkpoint_evaluation."""
+        output = self.root / 'outputs/evaluation' / run_name
+        checkpoints = output / 'checkpoints'
+        checkpoints.mkdir(parents=True)
+        (self.latest.parent / 'step_00000001.pt').write_bytes(b'early safety save')
+        protocol = {
+            'trials_per_task': 2, 'seed': 42, 'num_envs': 2, 'batch_size': 2,
+            'max_env_steps': 20, 'execute_action_steps': 5,
+        }
+        manifest_records = []
+        result_records = []
+        all_trials = []
+        files = {}
+        for index, step in enumerate(steps):
+            path = self.latest.parent / f'step_{step:08d}.pt'
+            path.write_bytes(f'snapshot {step}'.encode())
+            sha256 = backup.digest(path)
+            filename = path.name
+            wins = 2 if step == steps[-1] else 0
+            trials = []
+            for task, successes in [('task_a', 1), ('task_b', wins)]:
+                for state in range(2):
+                    success = state < successes
+                    trials.append({
+                        'task': task,
+                        'state_index': state,
+                        'env_seed': 100 + len(trials),
+                        'policy_seed': 200 + len(trials),
+                        'success': success,
+                        'steps': 3 if success else 20,
+                        'exit_reason': 'success' if success else 'step_limit',
+                        'evaluation_run_id': run_name,
+                        'checkpoint_name': filename,
+                        'checkpoint_step': step,
+                        'checkpoint_sha256': sha256,
+                        'checkpoint_run_id': run_name,
+                    })
+            summary = {
+                'overall': {'successes': 1 + wins, 'trials': 4, 'success_rate': (1 + wins) / 4},
+                'per_task': {
+                    'task_a': {'successes': 1, 'trials': 2, 'success_rate': 0.5},
+                    'task_b': {'successes': wins, 'trials': 2, 'success_rate': wins / 2},
+                },
+            }
+            if mutate:
+                mutate(protocol, trials, summary)
+            trial_file = f'checkpoints/checkpoint-{index:03d}-step-{step:08d}-{sha256[:12]}.json'
+            record = {
+                'checkpoint': str(path),
+                'filename': filename,
+                'checkpoint_run_id': run_name,
+                'step': step,
+                'sha256': sha256,
+                'protocol': protocol,
+                'duration_sec': 1.0,
+                'summary': summary,
+                'trials_file': trial_file,
+            }
+            manifest_records.append({
+                'path': str(path),
+                'filename': filename,
+                'step': step,
+                'checkpoint_run_id': run_name,
+                'sha256': sha256,
+            })
+            result_records.append(record)
+            checkpoint_record = (output / trial_file)
+            checkpoint_record.write_text(json.dumps({**record, 'trials': trials}))
+            files[trial_file] = checkpoint_record.read_bytes()
+            all_trials.extend(trials)
+        manifest = {
+            'run_id': run_name,
+            'created_at': '2026-01-01T00:00:00+00:00',
+            'checkpoints': manifest_records,
+            'protocol': protocol,
+        }
+        results = {
+            'run_id': run_name,
+            'created_at': '2026-01-01T00:00:00+00:00',
+            'protocol': protocol,
+            'checkpoints': result_records,
+        }
+        best = select_checkpoint(results=results)
+        files.update({
+            'manifest.json': json.dumps(manifest).encode(),
+            'results.json': json.dumps(results).encode(),
+            'trials.jsonl': ''.join(
+                json.dumps(trial) + '\n' for trial in all_trials).encode(),
+            'best_checkpoint.json': json.dumps(best).encode(),
+        })
+        (output / 'manifest.json').write_bytes(files['manifest.json'])
+        (output / 'results.json').write_bytes(files['results.json'])
+        (output / 'trials.jsonl').write_bytes(files['trials.jsonl'])
+        (output / 'best_checkpoint.json').write_bytes(files['best_checkpoint.json'])
+        return output, files
+
+    def test_evaluation_artifacts_sync_and_final_proof_binding(self):
+        """Sync partial evaluation output, then require and bind final artifacts."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config()
+        self.latest.write_bytes(b'local checkpoint')
+        (self.latest.parent / 'step_00000001.pt').write_bytes(b'first snapshot')
+        partial = self.root / 'outputs/evaluation/run'
+        partial.mkdir(parents=True)
+        (partial / 'manifest.json').write_text('{"partial": true}')
+        destination = f's3://{backup._bucket()}/runs/run/evaluation/'
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 42}
+        with mock.patch.dict(sys.modules, torch=torch), \
+                mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=self.config, run_name='run')
+            aws.assert_any_call(
+                's3', 'sync', str(partial), destination,
+                '--exclude', '*.tmp', '--only-show-errors')
+            aws.reset_mock()
+            with self.assertRaises(FileNotFoundError):
+                backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+            aws.assert_not_called()
+            self.assertFalse(self.proof.exists())
+
+        shutil.rmtree(partial)
+        output, files = self._write_evaluation_fixture()
+        with mock.patch.dict(sys.modules, torch=torch), \
+                mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+            aws.assert_any_call(
+                's3', 'cp', str(output), destination, '--recursive',
+                '--exclude', '*.tmp', '--only-show-errors')
+        proof = json.loads(self.proof.read_text())
+        self.assertEqual(proof['run_name'], 'run')
+        self.assertEqual(proof['global_step'], 42)
+        self.assertEqual(proof['sha256'], backup.digest(self.latest))
+        evaluation = proof['evaluation']
+        for name, key in (
+            ('manifest.json', 'manifest_sha256'),
+            ('results.json', 'results_sha256'),
+            ('trials.jsonl', 'trials_sha256'),
+            ('best_checkpoint.json', 'best_checkpoint_sha256'),
+        ):
+            self.assertEqual(evaluation[key], hashlib.sha256(files[name]).hexdigest())
+        self.assertEqual(len(evaluation['checkpoints_sha256']), 64)
+        self.assertEqual(len(proof['snapshots']), 3)  # Includes the unscored safety save.
+
+    def test_single_step_evaluation_includes_the_safety_save(self):
+        """Step one is evaluated when it is final even if not scheduled."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config(steps=1)
+        self.latest.write_bytes(b'local checkpoint')
+        self._write_evaluation_fixture(steps=(1,))
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 1}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws'):
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+        self.assertIn('evaluation', json.loads(self.proof.read_text()))
+
+    def test_large_evaluation_uses_one_transfer_and_compact_proof(self):
+        """Keep 500 snapshots plus their evaluation below Linux's per-argument limit."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config(steps=500, interval=1)
+        self.latest.write_bytes(b'local checkpoint')
+        output, _ = self._write_evaluation_fixture(steps=range(1, 501))
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 500}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws') as aws:
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+        self.assertLess(self.proof.stat().st_size, 128 * 1024)
+        transfers = [call for call in aws.call_args_list if call.args[2].startswith(str(output))]
+        self.assertEqual(len(transfers), 1)
+
+    def test_verify_evaluation_rejects_tampering(self):
+        """Check S3 bytes, exact ranking and identities even with recomputed report hashes."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config()
+        self.latest.write_bytes(b'local checkpoint')
+        output, files = self._write_evaluation_fixture()
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 42}
+        with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(backup, '_aws'):
+            backup.sync(config_path=self.config, run_name='run', final_proof=self.proof)
+        proof = json.loads(self.proof.read_text())
+
+        def training_digest(uri):
+            if uri.endswith('train-config.yaml'):
+                return backup.digest(self.config)
+            return backup.digest(self.latest.parent / Path(uri).name)
+
+        def download(*args):
+            self.assertEqual(args[:3], ('s3', 'sync', f's3://{backup._bucket()}/runs/run/evaluation/'))
+            shutil.copytree(output, args[3], dirs_exist_ok=True)
+
+        self.enterContext(mock.patch.dict(os.environ, RESOLVED_CONFIG=str(self.config)))
+        self.enterContext(mock.patch.object(backup, '_s3_digest', side_effect=training_digest))
+        aws = self.enterContext(mock.patch.object(backup, '_aws', side_effect=download))
+        result = backup.verify(run_name='run', expected_step=42, proof=proof)
+        self.assertTrue(result['evaluation'].startswith('verified'), result)
+        aws.assert_called_once()
+        missing = dict(proof)
+        del missing['evaluation']
+        result = backup.verify(run_name='run', expected_step=42, proof=missing)
+        self.assertIn('missing evaluation verification', result['checkpoints'])
+        for name, original in files.items():
+            with self.subTest(name=name):
+                (output / name).write_bytes(original + b' ')
+                result = backup.verify(run_name='run', expected_step=42, proof=proof)
+                self.assertIn('SHA-256 mismatch', result['evaluation'])
+                (output / name).write_bytes(original)
+
+        for name, field, value, message in (
+            ('best_checkpoint.json', 'ranking', [], 'results ranking'),
+            ('manifest.json', 'step', 1, 'manifest'),
+            ('manifest.json', 'sha256', '0' * 64, 'manifest'),
+            ('results.json', 'step', 1, 'training snapshot'),
+            ('results.json', 'sha256', '0' * 64, 'training snapshot'),
+        ):
+            with self.subTest(name=name, field=field):
+                data = json.loads(files[name])
+                if field == 'ranking':
+                    data[field] = value
+                else:
+                    data['checkpoints'][0][field] = value
+                changed = {name: data}
+                if name == 'results.json':
+                    changed['best_checkpoint.json'] = select_checkpoint(results=data)
+                hashes = dict(proof['evaluation'])
+                for path, report in changed.items():
+                    (output / path).write_text(json.dumps(report))
+                    hashes[f'{Path(path).stem}_sha256'] = backup.digest(output / path)
+                result = backup.verify(run_name='run', expected_step=42,
+                                       proof={**proof, 'evaluation': hashes})
+                self.assertIn(message, result['evaluation'])
+                for path in changed:
+                    (output / path).write_bytes(files[path])
+
+    def test_evaluation_rejects_consistent_but_incorrect_reports(self):
+        """Regenerate all report copies and rankings around the same incorrect data."""
+        self._write_rollout_config()
+        config = yaml.safe_load(self.config.read_text())
+        for case, message, mutate in (
+            ('wrong seed', 'protocol', lambda p, t, s: p.update(seed=43)),
+            ('missing key', 'protocol', lambda p, t, s: p.pop('batch_size')),
+            ('extra key', 'protocol', lambda p, t, s: p.update(enabled=True)),
+            ('float count', 'protocol', lambda p, t, s: p.update(num_envs=2.0)),
+            ('wrong task', 'task/state', lambda p, t, s: t[0].update(task='unknown')),
+            ('duplicate state', 'task/state', lambda p, t, s: t[0].update(state_index=1)),
+            ('extra state', 'task/state', lambda p, t, s: t[0].update(state_index=2)),
+            ('boolean state', 'task/state', lambda p, t, s: t[0].update(state_index=False)),
+            ('missing state', 'task/state', lambda p, t, s: t.pop()),
+            ('integer success', 'boolean', lambda p, t, s: t[0].update(success=1)),
+            ('task wins', 'summary', lambda p, t, s: s['per_task']['task_a'].update(successes=0)),
+            ('task rate', 'summary', lambda p, t, s: s['per_task']['task_a'].update(success_rate=0.0)),
+            ('total wins', 'summary', lambda p, t, s: s['overall'].update(successes=2)),
+            ('total rate', 'summary', lambda p, t, s: s['overall'].update(success_rate=0.5)),
+        ):
+            with self.subTest(case=case):
+                output, _ = self._write_evaluation_fixture(steps=(42,), mutate=mutate)
+                snapshot = self.latest.parent / 'step_00000042.pt'
+                proof = {
+                    'run_name': 'run', 'global_step': 42,
+                    'snapshots': [{'filename': snapshot.name, 'sha256': backup.digest(snapshot)}],
+                }
+                with self.assertRaisesRegex(ValueError, message):
+                    backup.evaluation_proof(source=output, proof=proof, config=config)
+                shutil.rmtree(output)
+
+    def test_real_evaluation_output_matches_backup_proof(self):
+        """Run the real evaluator and selector with fake policy inference and no network."""
+        import torch
+        from nano_pi0 import checkpoint_evaluation as evaluator
+        from tests.test_checkpoint_evaluation import make_config, make_checkpoint, fake_trials
+
+        config = make_config(num_steps=4)
+        config['rollout']['enabled'] = True
+        config['checkpoint']['save_every_n_steps'] = 2
+        directory = self.root / 'outputs/checkpoints/train-run'
+        directory.mkdir(parents=True)
+        proof = {'run_name': 'train-run', 'global_step': 4, 'snapshots': []}
+        for step in (1, 2, 4):
+            path = make_checkpoint(path=directory / f'step_{step:08d}.pt', step=step,
+                                   config=config, completed=step == 4)
+            proof['snapshots'].append({'filename': path.name, 'sha256': backup.digest(path)})
+        policy = {'model': 'policy-1', 'normalizer': None, 'task_files': {}}
+        trials = fake_trials(model=policy['model'], settings=config['rollout'])
+        with (
+            mock.patch.object(evaluator, 'PROJECT_ROOT', self.root),
+            mock.patch.object(evaluator, 'load_policy', return_value=policy),
+            mock.patch.object(evaluator, 'evaluate_rollouts', return_value=trials),
+        ):
+            result = evaluator.evaluate_training_run(
+                config=config, run_id='train-run', device=torch.device('cpu'), tracking=None, tensorboard=None,
+            )
+        source = Path(result['run_dir'])
+        proof['evaluation'] = backup.evaluation_proof(source=source, proof=proof, config=config)
+        self.assertEqual(backup.evaluation_proof(source=source, proof=proof, config=config), proof['evaluation'])
+
+    def test_prepare_evaluation_syncs_forces_latest_and_verifies_snapshots(self):
+        """Prepare remote evaluation by syncing, force-copying latest and checking S3."""
+        self.enterContext(mock.patch.object(backup, 'REPO', self.root))
+        self._write_rollout_config()
+        self.latest.write_bytes(b'local checkpoint')
+        snapshot = self.latest.parent / 'step_00000001.pt'
+        snapshot.write_bytes(b'first snapshot')
+        torch = mock.Mock()
+        torch.load.return_value = {'run_id': 'run', 'global_step': 42}
+        calls = []
+
+        def record_aws(*args, **kwargs):
+            calls.append(args)
+            return mock.Mock(returncode=0)
+
+        bucket = backup._bucket()
+        digests = {
+            f's3://{bucket}/runs/run/train-config.yaml': backup.digest(self.config),
+            f's3://{bucket}/checkpoints/run/latest.pt': backup.digest(self.latest),
+            f's3://{bucket}/checkpoints/run/{snapshot.name}': backup.digest(snapshot),
+        }
+        with mock.patch.dict(sys.modules, torch=torch), \
+                mock.patch.object(backup, '_aws', side_effect=record_aws), \
+                mock.patch.object(backup, '_s3_digest', side_effect=digests.__getitem__):
+            proof = backup.verify_training_snapshots(
+                config_path=self.config, run_name='run')
+        self.assertEqual(proof['global_step'], 42)
+        sync_index = next(
+            index for index, args in enumerate(calls)
+            if args[:2] == ('s3', 'sync') and args[2] == str(self.latest.parent))
+        latest_copy = next(
+            index for index, args in enumerate(calls)
+            if args[:2] == ('s3', 'cp')
+            and args[3] == f's3://{bucket}/checkpoints/run/latest.pt')
+        self.assertGreater(latest_copy, sync_index)
+
+        with mock.patch.dict(sys.modules, torch=torch), \
+                mock.patch.object(backup, '_aws', side_effect=record_aws), \
+                mock.patch.object(
+                    backup,
+                    '_s3_digest',
+                    side_effect=lambda uri: (
+                        '0' * 64
+                        if uri.endswith(snapshot.name)
+                        else digests[uri]
+                    ),
+                ):
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+                backup.verify_training_snapshots(
+                    config_path=self.config, run_name='run')
+
+        with mock.patch.object(
+            backup,
+            'verify_training_snapshots',
+            return_value={'run_name': 'run', 'global_step': 42},
+        ) as helper:
+            self.assertEqual(backup.main(argv=[
+                'prepare-evaluation',
+                '--config', str(self.config),
+                '--run-name', 'run',
+            ]), 0)
+            helper.assert_called_once_with(config_path=self.config, run_name='run')
 
     def test_local_verification(self):
         """Reject a stale proof, corrupted stream or nonzero AWS exit after EOF."""

@@ -1,10 +1,12 @@
 """Train Nano Pi 0 on LIBERO action chunks."""
 
 import argparse
+import gc
+import os
 from pathlib import Path
 import random
 import sys
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 
 import numpy as np
 import torch
@@ -12,6 +14,7 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from nano_pi0.checkpoint_evaluation import evaluate_training_run
 from nano_pi0.nano_pi0 import NanoPi0, VlmMetadata
 from nano_pi0.training.checkpoint import CheckpointRun
 from nano_pi0.training.config import CONFIG_PATH, feature_cache_path, load_config
@@ -44,6 +47,29 @@ def train(*, config_path=CONFIG_PATH, resume=None):
     if not torch.cuda.is_available():
         raise ValueError("CUDA is not available")
     run_training(config=config, device=torch.device("cuda"), resume=resume)
+
+
+def wait_for_training_backup(*, directory: Path, run_id: str) -> None:
+    """Only start Vast evaluation once the backup service verifies this run's snapshots."""
+    request = directory / "training-completed"
+    verified = directory / "training-backup-verified"
+    if request.exists() or verified.exists():
+        raise RuntimeError("Unexpected existing training backup markers")
+    temporary = request.with_suffix(".tmp")
+    temporary.write_text(run_id + "\n")
+    temporary.replace(request)
+    print(f"Training complete: waiting for verified checkpoint backup for {run_id}", flush=True)
+    # Cover the backup service's bounded attempts, including a sync already in flight.
+    deadline = monotonic() + 2 * (3 * (1800 + 30) + 90) + 120
+    while monotonic() < deadline:
+        if (directory / "backup-failed").exists():
+            raise RuntimeError("Training backup failed before rollout evaluation")
+        if verified.is_file():
+            if verified.read_text().strip() != run_id:
+                raise RuntimeError("Training backup verification belongs to another run")
+            return
+        sleep(2)
+    raise TimeoutError("Training checkpoint backup was not verified before evaluation")
 
 
 def run_training(*, config, device, resume=None):
@@ -206,6 +232,24 @@ def run_training(*, config, device, resume=None):
                 tensorboard.flush()
             if tracking is not None:
                 tracking.commit()
+
+        if not config["rollout"]["enabled"]:
+            return
+        # Release the optimizer, persistent loader workers and resident features before inference.
+        run_id = run.run_id
+        del run, model, optimizer, resident, feature_cache, train_loader, val_loader, iterator
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        backup_state = os.environ.get("NANO_PI0_BACKUP_STATE")
+        if backup_state:
+            wait_for_training_backup(directory=Path(backup_state), run_id=run_id)
+        print(f"Starting post-training rollout evaluation for {run_id}", flush=True)
+        result = evaluate_training_run(
+            config=config, run_id=run_id, device=device, tracking=tracking, tensorboard=tensorboard,
+        )
+        best = result["best_checkpoint"]
+        print(f"Best checkpoint: {best['filename']} ({best['overall']['success_rate']:.1%})", flush=True)
 
 
 def main(*, argv: list[str] | None = None) -> None:

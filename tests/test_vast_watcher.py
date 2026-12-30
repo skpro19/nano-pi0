@@ -122,6 +122,21 @@ echo '{"checkpoints":"verified","tensorboard":"not_applicable: TensorBoard disab
         self.assertIn('tensorboard_verification: not_applicable: TensorBoard disabled', report)
         self.assertIn('final_cleanup_status: dry_run', report)
 
+    def test_failed_training_backup_blocks_post_training_cleanup(self):
+        """An unverified completed optimizer run must not be treated as failed training."""
+        self.command('ssh', '''
+case "${!#}" in
+  *COMPLETED*) printf 'FAILED=yes\\nTRAINING_BACKUP=pending\\n' ;;
+  *backup-final-succeeded*) exit 0 ;;
+  *) exit 1 ;;
+esac
+''')
+        result = subprocess.run(['bash', str(self.script), str(self.root)], timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        report = (self.root / 'report.txt').read_text()
+        self.assertIn('pre_evaluation_training_backup: pending', report)
+        self.assertIn('final_cleanup_status: refused_verification_failed', report)
+
     def test_abandoned_launch_needs_both_locks_and_no_runner_evidence(self):
         """Simulate a killed driver before dispatch, without an SSH server or rental."""
         script = self.script.read_text()

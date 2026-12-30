@@ -1,5 +1,6 @@
 """Serial checkpoint evaluation, durable records and metrics logging coverage."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,7 +10,7 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 import torch
 
 from nano_pi0 import checkpoint_evaluation
-from nano_pi0.checkpoint_evaluation import evaluate_checkpoints
+from nano_pi0.checkpoint_evaluation import evaluate_checkpoints, evaluate_training_run
 from scripts.evaluate_checkpoints import parse_args
 
 
@@ -28,8 +29,15 @@ class FakeRun:
         self.logged.append(row)
 
 
-def make_config(*, seed=42, tensorboard_enabled=False, log_dir="/tmp/tb", wandb_enabled=False):
+def make_config(
+    *,
+    seed=42,
+    num_steps=30,
+    tensorboard_enabled=False,
+    log_dir="/tmp/tb",
+    wandb_enabled=False):
     return {
+        "num_steps": num_steps,
         "dataset": {
             "root": "datasets/libero_spatial",
             "tasks": ["task_a", "task_b"],
@@ -59,10 +67,17 @@ def make_config(*, seed=42, tensorboard_enabled=False, log_dir="/tmp/tb", wandb_
     }
 
 
-def make_checkpoint(*, path: Path, step: int, config=None, model_identity=None):
+def make_checkpoint(
+    *,
+    path: Path,
+    step: int,
+    config=None,
+    model_identity=None,
+    run_id="train-run",
+    completed=False):
     state = {
         "format_version": 15,
-        "run_id": "train-run",
+        "run_id": run_id,
         "global_step": step,
         "config": config or make_config(),
         "episode_split": {"train": [], "validation": [["task_a", "demo_0"]], "fingerprint": "fp"},
@@ -85,7 +100,7 @@ def make_checkpoint(*, path: Path, step: int, config=None, model_identity=None):
         "train_metric": {"total": torch.zeros(()), "count": 0},
         "rng_state": {},
         "train_loss": 0.25,
-        "completed": False,
+        "completed": completed,
         "pending_metrics": {},
     }
     torch.save(state, path)
@@ -322,6 +337,281 @@ class CheckpointEvaluationTests(unittest.TestCase):
                 device=torch.device("cpu"),
                 run_id="existing",
             )
+
+    def test_auto_evaluation_scores_saved_steps_and_logs_without_mirroring(self):
+        config = make_config()
+        config["checkpoint"] = {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_steps": 10,
+        }
+        checkpoint_dir = self.root / "outputs/checkpoints/train-run"
+        checkpoint_dir.mkdir(parents=True)
+        for step in (1, 10, 20, 30):
+            make_checkpoint(
+                path=checkpoint_dir / f"step_{step:08d}.pt",
+                step=step,
+                config=config,
+                completed=step == 30,
+            )
+        (checkpoint_dir / "latest.pt").write_bytes(b"ignored")
+        (checkpoint_dir / "best.pt").write_bytes(b"ignored")
+        (checkpoint_dir / "notes.txt").write_text("ignored", encoding="utf-8")
+
+        policies = {
+            "step_00000010.pt": "policy-1",
+            "step_00000020.pt": "policy-2",
+            "step_00000030.pt": "policy-1",
+        }
+        loaded = []
+
+        def load_policy(*, ckpt_path, device):
+            loaded.append(ckpt_path.name)
+            return {
+                "model": policies[ckpt_path.name],
+                "normalizer": object(),
+                "task_files": {"task_a": Path("a"), "task_b": Path("b")},
+            }
+
+        class FakeTracking:
+            """Accept only the explicit non-mirrored evaluation logging hook."""
+
+            def __init__(self):
+                self.logged = []
+
+            def log_evaluation(self, *, step, metrics):
+                self.logged.append({"step": step, "metrics": dict(metrics)})
+
+        class FakeScalarStream:
+            def __init__(self):
+                self.calls = []
+
+            def add_scalar(self, tag, value, step):
+                self.calls.append((tag, value, step))
+
+        class FakeTensorboard:
+            def __init__(self):
+                self.train = FakeScalarStream()
+                self.flushes = 0
+
+            def flush(self):
+                self.flushes += 1
+
+        tracking = FakeTracking()
+        tensorboard = FakeTensorboard()
+        with (
+            patch.object(checkpoint_evaluation, "PROJECT_ROOT", self.root),
+            patch.object(checkpoint_evaluation, "load_policy", side_effect=load_policy),
+            patch.object(
+                checkpoint_evaluation,
+                "evaluate_rollouts",
+                side_effect=lambda *, model, normalizer, device, task_files, settings: fake_trials(
+                    model=model, settings=settings
+                ),
+            ),
+        ):
+            result = evaluate_training_run(
+                config=config,
+                run_id="train-run",
+                device=torch.device("cpu"),
+                tracking=tracking,
+                tensorboard=tensorboard,
+            )
+
+        self.assertEqual(
+            loaded,
+            ["step_00000010.pt", "step_00000020.pt", "step_00000030.pt"],
+        )
+        self.assertEqual([row["step"] for row in tracking.logged], [10, 20, 30])
+        expected_tags = {
+            "rollout/overall/success_rate",
+            "perf/rollout_duration_sec",
+            "rollout/task_a/success_rate",
+            "rollout/task_b/success_rate",
+        }
+        for row in tracking.logged:
+            self.assertEqual(set(row["metrics"]), expected_tags)
+        self.assertAlmostEqual(tracking.logged[1]["metrics"]["rollout/overall/success_rate"], 1.0)
+        self.assertEqual([step for _, _, step in tensorboard.train.calls], [10] * 4 + [20] * 4 + [30] * 4)
+        self.assertEqual({tag for tag, _, _ in tensorboard.train.calls}, expected_tags)
+        self.assertEqual(tensorboard.flushes, 3)
+
+        run_dir = self.root / "outputs/evaluation/train-run"
+        self.assertEqual(Path(result["run_dir"]), run_dir)
+        for name in ("manifest.json", "trials.jsonl", "results.json", "best_checkpoint.json"):
+            self.assertTrue((run_dir / name).is_file())
+        self.assertEqual(len(list((run_dir / "checkpoints").glob("*.json"))), 3)
+        self.assertEqual([item["step"] for item in result["results"]["checkpoints"]], [10, 20, 30])
+        selection = json.loads((run_dir / "best_checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(selection["selected"]["step"], 20)
+        self.assertAlmostEqual(selection["selected"]["overall"]["success_rate"], 1.0)
+        self.assertEqual(result["best_checkpoint"]["step"], 20)
+
+    def test_auto_evaluation_includes_step1_only_when_scheduled_or_final(self):
+        config = make_config(num_steps=2)
+        config["checkpoint"] = {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_steps": 1,
+        }
+        scheduled_dir = self.root / "outputs/checkpoints/scheduled"
+        scheduled_dir.mkdir(parents=True)
+        for step in (1, 2):
+            make_checkpoint(
+                path=scheduled_dir / f"step_{step:08d}.pt",
+                step=step,
+                config=config,
+                run_id="scheduled",
+                completed=step == 2,
+            )
+
+        final_config = make_config(num_steps=1)
+        final_config["checkpoint"] = {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_steps": 10,
+        }
+        final_dir = self.root / "outputs/checkpoints/final"
+        final_dir.mkdir(parents=True)
+        make_checkpoint(
+            path=final_dir / "step_00000001.pt",
+            step=1,
+            config=final_config,
+            run_id="final",
+            completed=True,
+        )
+
+        with (
+            patch.object(checkpoint_evaluation, "PROJECT_ROOT", self.root),
+            patch.object(
+                checkpoint_evaluation,
+                "load_policy",
+                return_value={"model": "policy-1", "normalizer": object(), "task_files": {"task_a": Path("a")}},
+            ),
+            patch.object(
+                checkpoint_evaluation,
+                "evaluate_rollouts",
+                side_effect=lambda *, model, normalizer, device, task_files, settings: [
+                    {"task": "task_a", "state_index": 0, "env_seed": 1, "policy_seed": 2,
+                     "success": True, "steps": 1, "exit_reason": "success"},
+                    {"task": "task_a", "state_index": 1, "env_seed": 3, "policy_seed": 4,
+                     "success": True, "steps": 1, "exit_reason": "success"},
+                ],
+            ),
+        ):
+            scheduled = evaluate_training_run(
+                config=config,
+                run_id="scheduled",
+                device=torch.device("cpu"),
+                tracking=None,
+                tensorboard=None,
+            )
+            final = evaluate_training_run(
+                config=final_config,
+                run_id="final",
+                device=torch.device("cpu"),
+                tracking=None,
+                tensorboard=None,
+            )
+
+        self.assertEqual(
+            [item["step"] for item in scheduled["results"]["checkpoints"]],
+            [1, 2],
+        )
+        self.assertEqual(
+            [item["step"] for item in final["results"]["checkpoints"]],
+            [1],
+        )
+
+    def test_auto_evaluation_allows_resumed_missing_older_files(self):
+        config = make_config()
+        config["checkpoint"] = {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_steps": 10,
+        }
+        checkpoint_dir = self.root / "outputs/checkpoints/resumed"
+        checkpoint_dir.mkdir(parents=True)
+        for step in (20, 30):
+            make_checkpoint(
+                path=checkpoint_dir / f"step_{step:08d}.pt",
+                step=step,
+                config=config,
+                run_id="resumed",
+                completed=step == 30,
+            )
+        with (
+            patch.object(checkpoint_evaluation, "PROJECT_ROOT", self.root),
+            patch.object(
+                checkpoint_evaluation,
+                "load_policy",
+                return_value={"model": "policy-1", "normalizer": object(), "task_files": {"task_a": Path("a")}},
+            ),
+            patch.object(
+                checkpoint_evaluation,
+                "evaluate_rollouts",
+                side_effect=lambda *, model, normalizer, device, task_files, settings: [
+                    {"task": "task_a", "state_index": 0, "env_seed": 1, "policy_seed": 2,
+                     "success": True, "steps": 1, "exit_reason": "success"},
+                    {"task": "task_a", "state_index": 1, "env_seed": 3, "policy_seed": 4,
+                     "success": True, "steps": 1, "exit_reason": "success"},
+                ],
+            ),
+        ):
+            result = evaluate_training_run(
+                config=config,
+                run_id="resumed",
+                device=torch.device("cpu"),
+                tracking=None,
+                tensorboard=None,
+            )
+        self.assertEqual([item["step"] for item in result["results"]["checkpoints"]], [20, 30])
+
+    def test_auto_evaluation_rejects_wrong_run_step_or_missing_final_before_loading(self):
+        config = make_config()
+        config["checkpoint"] = {
+            "enabled": True,
+            "save_dir": "outputs/checkpoints",
+            "save_every_n_steps": 10,
+        }
+        base = self.root / "outputs/checkpoints"
+
+        wrong_run_dir = base / "wrong-run"
+        wrong_run_dir.mkdir(parents=True)
+        make_checkpoint(path=wrong_run_dir / "step_00000010.pt", step=10, config=config, run_id="other")
+        make_checkpoint(path=wrong_run_dir / "step_00000030.pt", step=30, config=config, run_id="wrong-run", completed=True)
+
+        wrong_step_dir = base / "wrong-step"
+        wrong_step_dir.mkdir(parents=True)
+        make_checkpoint(path=wrong_step_dir / "step_00000010.pt", step=99, config=config, run_id="wrong-step")
+        make_checkpoint(path=wrong_step_dir / "step_00000030.pt", step=30, config=config, run_id="wrong-step", completed=True)
+
+        missing_final_dir = base / "missing-final"
+        missing_final_dir.mkdir(parents=True)
+        make_checkpoint(path=missing_final_dir / "step_00000010.pt", step=10, config=config, run_id="missing-final")
+        make_checkpoint(path=missing_final_dir / "step_00000020.pt", step=20, config=config, run_id="missing-final")
+
+        cases = (
+            ("wrong-run", "run"),
+            ("wrong-step", "global_step"),
+            ("missing-final", "final"),
+        )
+        for run_id, pattern in cases:
+            with self.subTest(run_id=run_id):
+                with (
+                    patch.object(checkpoint_evaluation, "PROJECT_ROOT", self.root),
+                    patch.object(checkpoint_evaluation, "load_policy") as load,
+                ):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        evaluate_training_run(
+                            config=config,
+                            run_id=run_id,
+                            device=torch.device("cpu"),
+                            tracking=None,
+                            tensorboard=None,
+                        )
+                    load.assert_not_called()
+                self.assertFalse((self.root / "outputs/evaluation" / run_id).exists())
 
     def test_cli_accepts_serial_checkpoint_list_and_seed_override(self):
         args = parse_args(argv=[

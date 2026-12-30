@@ -2,6 +2,7 @@
 """Discover one fresh run and sync/verify its checkpoints and TensorBoard logs."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -21,11 +22,14 @@ from workflow_common import BUCKET, CHECKPOINT_BASE, REGION, REPO, RUNS_BASE, at
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from nano_pi0.benchmarking import dataloader, paired_analysis
+from auto_evaluation import evaluation_proof
 
 
 BENCHMARK_CONFIG = REPO / "configs/benchmark-rollouts.yaml"
 FOLLOWUP_CONFIG = REPO / "configs/benchmark-followup.yaml"
 TB_DISABLED = "not_applicable: TensorBoard disabled"
+SNAPSHOT_PARALLEL_THRESHOLD = 8
+SNAPSHOT_MAX_WORKERS = 4
 
 
 def _evaluation_config(config_path: Path):
@@ -82,6 +86,9 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     sync.add_argument("--config", type=Path, required=True)
     sync.add_argument("--run-name", required=True)
     sync.add_argument("--final-proof", type=Path, help="Write proof for completed training only")
+    prepare = subparsers.add_parser("prepare-evaluation")
+    prepare.add_argument("--config", type=Path, required=True)
+    prepare.add_argument("--run-name", required=True)
     verify = subparsers.add_parser("verify")
     verify.add_argument("--run-name", required=True)
     verify.add_argument("--expected-step", type=int, required=True)
@@ -170,6 +177,17 @@ def _final_proof(*, latest: Path, config_path: Path, run_name: str) -> dict:
     ]
     return {"run_name": run_name, "global_step": step, "sha256": digest(latest),
             "config_sha256": digest(config_path), "snapshots": snapshots}
+
+
+def _rollout_evaluation_enabled(config: dict) -> bool:
+    """Detect regular training configs that produce post-training evaluation artifacts."""
+    rollout = config.get("rollout")
+    return isinstance(rollout, dict) and rollout.get("enabled") is True
+
+
+def _evaluation_artifacts_source(*, run_name: str) -> Path:
+    """Resolve the fixed auto-evaluation output directory for one training run."""
+    return REPO / "outputs/evaluation" / run_name
 
 
 def _sync_dataloader(*, config_path: Path, run_name: str,
@@ -309,9 +327,14 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
     tensorboard_destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/tensorboard/"
     excludes = ["--exclude", "*.tmp"]
     tensorboard_excludes = ["--exclude", "*.tmp"]
+    evaluation = None
+    if _rollout_evaluation_enabled(config):
+        evaluation = _evaluation_artifacts_source(run_name=run_name)
     if final_proof is not None:
         latest = checkpoint_source / "latest.pt"
         proof = _final_proof(latest=latest, config_path=config_path, run_name=run_name)
+        if evaluation is not None:
+            proof["evaluation"] = evaluation_proof(source=evaluation, proof=proof, config=config)
         # Force final copies because sync can skip same-sized replacements.
         if config["wandb"]["enabled"]:
             transaction = _wandb_transaction(run_name)
@@ -332,6 +355,21 @@ def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -
     if tensorboard_source is not None:
         _aws("s3", "sync", str(tensorboard_source), tensorboard_destination,
              *tensorboard_excludes, "--only-show-errors")
+    if evaluation is not None and (final_proof is not None or evaluation.is_dir()):
+        # Force final copies in one transfer, including same-size report replacements.
+        destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/evaluation/"
+        if final_proof is None:
+            _aws("s3", "sync", str(evaluation), destination, "--exclude", "*.tmp", "--only-show-errors")
+        else:
+            _aws("s3", "cp", str(evaluation), destination, "--recursive",
+                 "--exclude", "*.tmp", "--only-show-errors")
+    # A failed evaluation has no success proof, but the closed W&B history is still useful.
+    if (evaluation is not None and final_proof is None and config["wandb"]["enabled"]
+            and (config_path.parent / "state/failed").exists()
+            and (config_path.parent / "state/training-backup-verified").exists()):
+        transaction = _wandb_transaction(run_name)
+        _aws("s3", "cp", str(transaction),
+             f"s3://{bucket}/{RUNS_BASE}/{run_name}/wandb/{transaction.name}", "--only-show-errors")
     _aws("s3", "cp", str(config_path),
          f"s3://{bucket}/{RUNS_BASE}/{run_name}/train-config.yaml", "--only-show-errors")
     control_dir = config_path.parent
@@ -367,6 +405,87 @@ def _s3_digest(uri: str) -> str:
         if process.wait() != 0:
             raise RuntimeError(f"could not download {uri}")
     return checksum
+
+
+def _validated_snapshot_entries(*, snapshots) -> list[tuple[str, str]] | None:
+    """Validate every snapshot name and digest before any S3 download starts."""
+    if not isinstance(snapshots, list):
+        return None
+    entries = []
+    seen = set()
+    for snapshot in snapshots:
+        if not isinstance(snapshot, dict):
+            return None
+        name = snapshot.get("filename")
+        expected = snapshot.get("sha256")
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or not name.startswith("step_")
+            or not name.endswith(".pt")
+            or name in seen
+            or not isinstance(expected, str)
+            or len(expected) != 64
+        ):
+            return None
+        seen.add(name)
+        entries.append((name, expected))
+    return entries
+
+
+def _digest_s3_checks(
+    *,
+    checks: list[tuple[str, str]],
+    parallel: bool) -> list[tuple[str, str, str | None, OSError | RuntimeError | None]]:
+    """Hash URI/expected pairs in order, using at most four workers when parallel."""
+    def digest_one(check: tuple[str, str]):
+        uri, expected = check
+        try:
+            return uri, expected, _s3_digest(uri), None
+        except (OSError, RuntimeError) as error:
+            return uri, expected, None, error
+
+    if not parallel:
+        return [digest_one(check) for check in checks]
+    with ThreadPoolExecutor(max_workers=SNAPSHOT_MAX_WORKERS) as executor:
+        return list(executor.map(digest_one, checks))
+
+
+def verify_training_snapshots(*, config_path: Path, run_name: str) -> dict:
+    """Sync training artifacts, force latest.pt, and verify every local snapshot in S3."""
+    config = yaml.safe_load(config_path.read_text())
+    if _dataloader_config(config_path) is not None or _evaluation_config(config_path) is not None:
+        raise RuntimeError("Expected a training config for snapshot verification")
+    sync(config_path=config_path, run_name=run_name)
+    checkpoint_dir, _ = _config_roots(config)
+    latest = checkpoint_dir / run_name / "latest.pt"
+    proof = _final_proof(latest=latest, config_path=config_path, run_name=run_name)
+    snapshot_entries = _validated_snapshot_entries(snapshots=proof.get("snapshots"))
+    if snapshot_entries is None:
+        raise RuntimeError("malformed snapshot verification")
+    bucket = _bucket()
+    destination = f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/"
+    # Sync can skip same-sized replacements, so force the latest checkpoint copy.
+    _aws("s3", "cp", str(latest), destination + "latest.pt", "--only-show-errors")
+    base_checks = [
+        (f"s3://{bucket}/{RUNS_BASE}/{run_name}/train-config.yaml", proof["config_sha256"]),
+        (destination + "latest.pt", proof["sha256"]),
+    ]
+    snapshot_checks = [
+        (destination + name, expected)
+        for name, expected in snapshot_entries
+    ]
+    results = _digest_s3_checks(checks=base_checks, parallel=False)
+    results.extend(_digest_s3_checks(
+        checks=snapshot_checks,
+        parallel=len(snapshot_checks) > SNAPSHOT_PARALLEL_THRESHOLD,
+    ))
+    for uri, expected, checksum, error in results:
+        if error is not None:
+            raise error
+        if checksum != expected:
+            raise RuntimeError(f"SHA-256 mismatch for {uri}")
+    return proof
 
 
 def _protocol_fingerprint(protocol: dict) -> str:
@@ -1080,6 +1199,7 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
     # Bind the proof to the watcher's trusted snapshot before applying its log policy.
     disabled = False
     verify_wandb = "wandb_sha256" in proof
+    config = None
     if resolved_config:
         snapshot = Path(resolved_config).read_bytes()
         if hashlib.sha256(snapshot).hexdigest() != proof.get("config_sha256"):
@@ -1088,6 +1208,20 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         config = yaml.safe_load(snapshot)
         disabled = config["tensorboard"].get("enabled") is False
         verify_wandb |= config["wandb"]["enabled"]
+    evaluation_required = config is not None and _rollout_evaluation_enabled(config)
+    has_evaluation_proof = "evaluation" in proof
+    if evaluation_required or has_evaluation_proof:
+        result["evaluation"] = "failed"
+    if evaluation_required and not has_evaluation_proof:
+        result["checkpoints"] = "failed: final proof is missing evaluation verification"
+        return result
+    if has_evaluation_proof and not evaluation_required:
+        result["checkpoints"] = (
+            "failed: trusted local config unavailable for evaluation proof"
+            if config is None
+            else "failed: evaluation proof rejected for training config"
+        )
+        return result
     if verify_wandb:
         objects.append((RUNS_BASE, f"wandb/run-{run_name}.wandb", "wandb_sha256"))
     # Never let an omitted baseline or followup hash downgrade a benchmark run.
@@ -1101,6 +1235,14 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         objects.append((RUNS_BASE, "tensorboard/baseline.json", "baseline_sha256"))
     if verify_followup:
         objects.append((RUNS_BASE, 'tensorboard/followup.json', 'followup_sha256'))
+    snapshots = proof.get("snapshots")
+    if not isinstance(snapshots, list):
+        result["checkpoints"] = "failed: final proof is missing snapshot verifications"
+        return result
+    snapshot_entries = _validated_snapshot_entries(snapshots=snapshots)
+    if snapshot_entries is None:
+        result["checkpoints"] = "failed: malformed snapshot verification"
+        return result
     for base, name, key in objects:
         try:
             checksum = _s3_digest(f"s3://{bucket}/{base}/{run_name}/{name}")
@@ -1110,40 +1252,39 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
         if checksum != proof.get(key):
             result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
             return result
-    snapshots = proof.get("snapshots")
-    if not isinstance(snapshots, list):
-        result["checkpoints"] = "failed: final proof is missing snapshot verifications"
-        return result
-    seen_snapshots = set()
-    for snapshot in snapshots:
-        if not isinstance(snapshot, dict):
-            result["checkpoints"] = "failed: malformed snapshot verification"
-            return result
-        name = snapshot.get("filename")
-        expected = snapshot.get("sha256")
-        if (
-            not isinstance(name, str)
-            or Path(name).name != name
-            or not name.startswith("step_")
-            or not name.endswith(".pt")
-            or name in seen_snapshots
-            or not isinstance(expected, str)
-            or len(expected) != 64
-        ):
-            result["checkpoints"] = "failed: malformed snapshot verification"
-            return result
-        seen_snapshots.add(name)
-        try:
-            checksum = _s3_digest(f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/{name}")
-        except (OSError, RuntimeError) as error:
+    snapshot_results = _digest_s3_checks(
+        checks=[
+            (f"s3://{bucket}/{CHECKPOINT_BASE}/{run_name}/{name}", expected)
+            for name, expected in snapshot_entries
+        ],
+        parallel=len(snapshot_entries) > SNAPSHOT_PARALLEL_THRESHOLD,
+    )
+    for (name, _), (_, expected, checksum, error) in zip(snapshot_entries, snapshot_results):
+        if error is not None:
             result["checkpoints"] = f"failed: {error}"
             return result
         if checksum != expected:
             result["checkpoints"] = f"failed: SHA-256 mismatch for snapshot {name}"
             return result
+    if evaluation_required:
+        try:
+            # A fresh directory makes missing S3 objects observable without per-file calls.
+            with tempfile.TemporaryDirectory() as directory:
+                _aws("s3", "sync", f"s3://{bucket}/{RUNS_BASE}/{run_name}/evaluation/",
+                     directory, "--only-show-errors")
+                evaluation_proof(source=Path(directory), proof=proof, config=config)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            result["checkpoints"] = f"failed: {error}"
+            result["evaluation"] = f"failed: {error}"
+            return result
+        result["evaluation"] = (
+            "verified evaluation artifacts, selected best, results and trials"
+        )
     result["checkpoints"] = f"verified latest.pt step {expected_step} and train-config.yaml SHA-256"
     if snapshots:
         result["checkpoints"] += f" and {len(snapshots)} periodic snapshot SHA-256"
+    if evaluation_required:
+        result["checkpoints"] += " and evaluation artifact SHA-256"
     if verify_baseline:
         result["checkpoints"] += " and baseline.json SHA-256"
     if verify_followup:
@@ -1188,15 +1329,21 @@ def main(*, argv: list[str] | None = None) -> int:
         if args.command == "sync":
             sync(config_path=args.config, run_name=args.run_name, final_proof=args.final_proof)
             return 0
+        if args.command == "prepare-evaluation":
+            proof = verify_training_snapshots(
+                config_path=args.config, run_name=args.run_name)
+            print(json.dumps(proof))
+            return 0
         if args.command == "verify":
             result = verify(run_name=args.run_name, expected_step=args.expected_step,
                             proof=json.loads(args.proof))
             print(json.dumps(result))
+            dedicated = result["tensorboard"].startswith("not_applicable")
             artifacts_verified = (
                 result["tensorboard"].startswith("verified")
                 or result["tensorboard"] == TB_DISABLED
-                or result.get("evaluation", "").startswith("verified")
-                or result.get("dataloader", "").startswith("verified")
+                or (dedicated and result.get("evaluation", "").startswith("verified"))
+                or (dedicated and result.get("dataloader", "").startswith("verified"))
             )
             return 0 if result["checkpoints"].startswith("verified") and artifacts_verified else 1
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as error:

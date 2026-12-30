@@ -95,6 +95,8 @@ fi
 export MUJOCO_GL=egl
 export PYOPENGL_PLATFORM=egl
 export TRAIN_CONFIG
+# The trainer waits for this instance's independent backup service before scoring.
+export NANO_PI0_BACKUP_STATE="$CONTROL_DIR/state"
 
 # The uploaded config is renamed; only an exact copy selects a dedicated entrypoint.
 entrypoint=scripts/train.py

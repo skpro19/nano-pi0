@@ -1,17 +1,21 @@
 """Serial post-training checkpoint scoring with durable local records."""
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import torch
 
+from nano_pi0.checkpoint_selection import select_checkpoint
 from nano_pi0.inference import load_policy
 from nano_pi0.training.checkpoint import read_checkpoint
+from nano_pi0.training.config import PROJECT_ROOT
 from nano_pi0.training.logging import tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.tracking import wandb_writer
@@ -24,6 +28,8 @@ EVALUATION_ROLLOUT_KEYS = (
     "execute_action_steps",
     "seed",
 )
+CHECKPOINT_FILENAME = re.compile(r"^step_(\d{8})\.pt$")
+_UNSET = object()
 
 
 def _sha256_file(path: Path) -> str:
@@ -70,44 +76,89 @@ def _protocol_settings(*, config: dict, seed: int | None) -> dict:
     return settings
 
 
+def _validate_run_id(*, run_id) -> None:
+    """Require one safe path segment before joining it into output/checkpoint paths."""
+    if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError("run_id must be a safe single path segment")
+
+
 def _validate_checkpoints(*, checkpoint_paths, seed: int | None):
-    """Load all checkpoint headers and require a matched evaluation protocol."""
+    """Validate one checkpoint at a time, keeping only lightweight metadata in memory."""
     if not checkpoint_paths:
         raise ValueError("At least one checkpoint path is required")
     paths = [Path(path) for path in checkpoint_paths]
     if len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("Checkpoint paths must be unique")
     entries = []
+    baseline = None
     for path in paths:
         state = read_checkpoint(path)
         settings = _protocol_settings(config=state["config"], seed=seed)
-        entries.append({"path": path, "state": state, "protocol": settings})
-    first = entries[0]
-    for entry in entries[1:]:
-        state = entry["state"]
-        baseline = first["state"]
-        if entry["protocol"] != first["protocol"]:
-            raise ValueError("Checkpoints have different rollout evaluation protocols")
-        if state["model_identity"] != baseline["model_identity"]:
-            raise ValueError("Checkpoints have different model identities")
-        for section in ("dataset", "model", "vlm"):
-            if state["config"].get(section) != baseline["config"].get(section):
-                raise ValueError(f"Checkpoints have different {section} settings")
+        current = {
+            "protocol": settings,
+            "model_identity": state["model_identity"],
+            "config": state["config"],
+        }
+        if baseline is None:
+            baseline = current
+        else:
+            if settings != baseline["protocol"]:
+                raise ValueError("Checkpoints have different rollout evaluation protocols")
+            if current["model_identity"] != baseline["model_identity"]:
+                raise ValueError("Checkpoints have different model identities")
+            for section in ("dataset", "model", "vlm"):
+                if current["config"].get(section) != baseline["config"].get(section):
+                    raise ValueError(f"Checkpoints have different {section} settings")
+        entries.append({
+            "path": path,
+            "protocol": settings,
+            "state": {
+                "global_step": state["global_step"],
+                "run_id": state.get("run_id"),
+                "config": state["config"],
+            },
+        })
+        del state
     return entries
+
+
+def _evaluation_metrics(*, summary: dict, duration: float) -> dict:
+    """Build the flat scalar mapping shared by TensorBoard and W&B evaluation logging."""
+    metrics = {
+        "eval/overall/success_rate": summary["overall"]["success_rate"],
+        "eval/overall/successes": summary["overall"]["successes"],
+        "eval/overall/trials": summary["overall"]["trials"],
+        "perf/eval_duration_sec": duration,
+    }
+    for task, values in summary["per_task"].items():
+        metrics[f"eval/{task}/success_rate"] = values["success_rate"]
+        metrics[f"eval/{task}/successes"] = values["successes"]
+        metrics[f"eval/{task}/trials"] = values["trials"]
+    return metrics
 
 
 def _log_metrics(*, writer, summary: dict, step: int, duration: float) -> None:
     """Write checkpoint evaluation scalars to the active TensorBoard/W&B stream."""
     if writer is None:
         return
-    writer.train.add_scalar("eval/overall/success_rate", summary["overall"]["success_rate"], step)
-    writer.train.add_scalar("eval/overall/successes", summary["overall"]["successes"], step)
-    writer.train.add_scalar("eval/overall/trials", summary["overall"]["trials"], step)
-    writer.train.add_scalar("perf/eval_duration_sec", duration, step)
-    for task, metrics in summary["per_task"].items():
-        writer.train.add_scalar(f"eval/{task}/success_rate", metrics["success_rate"], step)
-        writer.train.add_scalar(f"eval/{task}/successes", metrics["successes"], step)
-        writer.train.add_scalar(f"eval/{task}/trials", metrics["trials"], step)
+    for tag, value in _evaluation_metrics(summary=summary, duration=duration).items():
+        writer.train.add_scalar(tag, value, step)
+
+
+def _log_training_evaluation(*, tracking, tensorboard, summary: dict, step: int, duration: float) -> None:
+    """Log scored metrics to the already-open training writers without mirroring."""
+    # Match the original in-training rollout tags so existing dashboards can overlay runs.
+    score = summary["overall"]["success_rate"]
+    print(f"Step {step}: rollout success {score:.1%}", flush=True)
+    metrics = {"rollout/overall/success_rate": score, "perf/rollout_duration_sec": duration}
+    for task, values in summary["per_task"].items():
+        metrics[f"rollout/{task}/success_rate"] = values["success_rate"]
+    if tracking is not None:
+        tracking.log_evaluation(step=step, metrics=metrics)
+    if tensorboard is not None:
+        for tag, value in metrics.items():
+            tensorboard.train.add_scalar(tag, value, step)
+        tensorboard.flush()
 
 
 def evaluate_checkpoints(
@@ -117,13 +168,14 @@ def evaluate_checkpoints(
     device: torch.device,
     run_id: str | None = None,
     seed: int | None = None,
-    log_metrics: bool = True) -> dict:
+    log_metrics: bool = True,
+    tracking=_UNSET,
+    tensorboard=_UNSET) -> dict:
     """Score checkpoints serially, persist local JSONL/JSON records and log metrics."""
     entries = _validate_checkpoints(checkpoint_paths=checkpoint_paths, seed=seed)
     if run_id is None:
         run_id = "eval-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
-        raise ValueError("run_id must be a safe single path segment")
+    _validate_run_id(run_id=run_id)
     output_dir = Path(output_dir)
     run_dir = output_dir / run_id
     if run_dir.exists() and any(run_dir.iterdir()):
@@ -134,6 +186,8 @@ def evaluate_checkpoints(
     config = entries[0]["state"]["config"]
     protocol = entries[0]["protocol"]
     created_at = datetime.now(timezone.utc).isoformat()
+    for entry in entries:
+        entry["sha256"] = _sha256_file(path=entry["path"])
     manifest = {
         "run_id": run_id,
         "created_at": created_at,
@@ -143,7 +197,7 @@ def evaluate_checkpoints(
                 "filename": entry["path"].name,
                 "step": entry["state"]["global_step"],
                 "checkpoint_run_id": entry["state"].get("run_id"),
-                "sha256": _sha256_file(path=entry["path"]),
+                "sha256": entry["sha256"],
             }
             for entry in entries
         ],
@@ -158,6 +212,7 @@ def evaluate_checkpoints(
     }
     _atomic_write_json(path=results_path, value=results)
 
+    existing_writers = tracking is not _UNSET or tensorboard is not _UNSET
     tensorboard_settings = (
         config["tensorboard"]
         if log_metrics
@@ -168,24 +223,27 @@ def evaluate_checkpoints(
         if log_metrics
         else {"wandb": {"enabled": False, "project": config.get("wandb", {}).get("project", "nano-pi0")}}
     )
-    with (
-        tensorboard_writer(
-            settings=tensorboard_settings,
-            has_validation=False,
-            run_id=run_id,
-        ) as tensorboard,
-        wandb_writer(
-            config=wandb_config,
-            run_id=run_id,
-            tensorboard=tensorboard,
-            resume_state=None,
-        ) as tracking,
-    ):
-        writer = tracking if tracking is not None else tensorboard
+    with ExitStack() as stack:
+        if existing_writers:
+            active_tracking = None if tracking is _UNSET else tracking
+            active_tensorboard = None if tensorboard is _UNSET else tensorboard
+        else:
+            active_tensorboard = stack.enter_context(tensorboard_writer(
+                settings=tensorboard_settings,
+                has_validation=False,
+                run_id=run_id,
+            ))
+            active_tracking = stack.enter_context(wandb_writer(
+                config=wandb_config,
+                run_id=run_id,
+                tensorboard=active_tensorboard,
+                resume_state=None,
+            ))
+        writer = active_tracking if active_tracking is not None else active_tensorboard
         for index, entry in enumerate(entries):
             checkpoint_path = entry["path"]
             state = entry["state"]
-            digest = _sha256_file(path=checkpoint_path)
+            digest = entry["sha256"]
             step = state["global_step"]
             policy = load_policy(ckpt_path=checkpoint_path, device=device)
             try:
@@ -233,14 +291,86 @@ def evaluate_checkpoints(
             _append_json_lines(path=trials_path, records=trial_records)
             results["checkpoints"].append(checkpoint_record)
             _atomic_write_json(path=results_path, value=results)
-            _log_metrics(
-                writer=writer,
-                summary=summary,
-                step=step,
-                duration=duration,
-            )
-            if tracking is not None:
-                tracking.commit()
-            if tensorboard is not None:
-                tensorboard.flush()
+            if existing_writers:
+                if log_metrics:
+                    _log_training_evaluation(
+                        tracking=active_tracking,
+                        tensorboard=active_tensorboard,
+                        summary=summary,
+                        step=step,
+                        duration=duration,
+                    )
+            else:
+                _log_metrics(
+                    writer=writer,
+                    summary=summary,
+                    step=step,
+                    duration=duration,
+                )
+                if active_tracking is not None:
+                    active_tracking.commit()
+                if active_tensorboard is not None:
+                    active_tensorboard.flush()
     return {"run_id": run_id, "run_dir": str(run_dir), "results": results}
+
+
+def _training_run_checkpoint_paths(*, config: dict, run_id: str):
+    """Validate and return saved step snapshots for one completed training run."""
+    _validate_run_id(run_id=run_id)
+    settings = config["checkpoint"]
+    num_steps = config["num_steps"]
+    interval = settings["save_every_n_steps"]
+    checkpoint_dir = PROJECT_ROOT / settings["save_dir"] / run_id
+    if not checkpoint_dir.is_dir():
+        raise ValueError(f"Checkpoint directory does not exist: {checkpoint_dir}")
+    candidates = []
+    for path in checkpoint_dir.iterdir():
+        match = CHECKPOINT_FILENAME.fullmatch(path.name)
+        if match is None or not path.is_file():
+            continue
+        step = int(match.group(1))
+        # CheckpointRun always publishes step 1 early; only score it when due by cadence or final.
+        if step == 1 and 1 % interval != 0 and step != num_steps:
+            continue
+        candidates.append((step, path))
+    candidates.sort(key=lambda item: item[0])
+    if not any(step == num_steps for step, _ in candidates):
+        raise ValueError(f"Missing final checkpoint for step {num_steps} in {checkpoint_dir}")
+    paths = []
+    for step, path in candidates:
+        state = read_checkpoint(path)
+        if state.get("run_id") != run_id:
+            raise ValueError(
+                f"Checkpoint {path.name} belongs to run {state.get('run_id')!r}, expected {run_id!r}"
+            )
+        if not 1 <= step <= num_steps:
+            raise ValueError(f"Checkpoint {path.name} step {step} is outside 1..{num_steps}")
+        if state.get("global_step") != step:
+            raise ValueError(
+                f"Checkpoint {path.name} global_step {state.get('global_step')!r} does not match {step}"
+            )
+        paths.append(path)
+        del state
+    return paths
+
+
+def evaluate_training_run(*, config: dict, run_id: str, device: torch.device, tracking, tensorboard) -> dict:
+    """Score a finished training run's saved snapshots and publish its best checkpoint record."""
+    checkpoint_paths = _training_run_checkpoint_paths(config=config, run_id=run_id)
+    result = evaluate_checkpoints(
+        checkpoint_paths=checkpoint_paths,
+        output_dir=PROJECT_ROOT / "outputs" / "evaluation",
+        device=device,
+        run_id=run_id,
+        tracking=tracking,
+        tensorboard=tensorboard,
+    )
+    selection = select_checkpoint(results=result["results"])
+    best_checkpoint_path = Path(result["run_dir"]) / "best_checkpoint.json"
+    _atomic_write_json(path=best_checkpoint_path, value=selection)
+    return {
+        **result,
+        "selection": selection,
+        "best_checkpoint": selection["selected"],
+        "best_checkpoint_path": str(best_checkpoint_path),
+    }

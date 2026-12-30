@@ -215,6 +215,8 @@ def validate_config(config):
     checkpoint = config["checkpoint"]
     if not isinstance(checkpoint["enabled"], bool):
         raise ValueError("checkpoint.enabled must be a boolean")
+    if rollout["enabled"] and not checkpoint["enabled"]:
+        raise ValueError("Post-training rollouts require checkpoint.enabled: true")
     if not isinstance(checkpoint["save_dir"], str) or not checkpoint["save_dir"].strip():
         raise ValueError("checkpoint.save_dir must be a non-empty string")
     interval = checkpoint["save_every_n_steps"]

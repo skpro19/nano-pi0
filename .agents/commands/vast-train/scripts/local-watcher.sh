@@ -114,6 +114,8 @@ FINISHED=no
 # A driver records launch intent before contacting the instance. On recovery,
 # training may already have started even if this watcher has not observed it.
 RUN_STARTED="${WATCHER_ASSUME_STARTED:-no}"
+TRAINING_BACKUP=not_requested
+PARTIAL_SYNC_FAILED=no
 RUN_OBSERVED=no
 TERMINAL_CONFIRMED=no
 START_EPOCH=$(date +%s)
@@ -150,6 +152,13 @@ probe() {
     if tmux has-session -t =$TRAIN_SESSION 2>/dev/null; then echo TRAIN_SESSION=yes; else echo TRAIN_SESSION=no; fi
     if [ -e completed ]; then echo COMPLETED=yes; else echo COMPLETED=no; fi
     if [ -e failed ]; then echo FAILED=yes; else echo FAILED=no; fi
+    if [ -e training-completed ]; then
+      if [ -s run-name ] && cmp -s run-name training-completed && cmp -s run-name training-backup-verified; then
+        echo TRAINING_BACKUP=verified
+      else
+        echo TRAINING_BACKUP=pending
+      fi
+    fi
     if [ -e run-status ]; then printf 'RUN_STATUS=%s\n' \"\$(cat run-status)\"; fi
     if [ -e run-name ]; then printf 'RUN_NAME=%s\n' \"\$(cat run-name)\"; fi
     line=\$(tr '\r' '\n' < $REMOTE_LOG 2>/dev/null | grep -v '^$' | tail -n 1)
@@ -217,8 +226,9 @@ verify_run() {
 
 cleanup() {
   if [ "$TERMINAL_CONFIRMED" = yes ]; then
-    if [ "$OUTCOME" = success ] && [ "$SUCCESS_BACKUP_VERIFIED" != yes ] \
-        && [ "$DESTROY_ON_BACKUP_FAILURE" != yes ]; then
+    # A failed pre-evaluation backup is not a failed optimizer run. Protect its snapshots.
+    if { [ "$OUTCOME" = success ] || [ "$TRAINING_BACKUP" = pending ] || [ "$PARTIAL_SYNC_FAILED" = yes ]; } \
+        && [ "$SUCCESS_BACKUP_VERIFIED" != yes ] && [ "$DESTROY_ON_BACKUP_FAILURE" != yes ]; then
       log "cleanup refused: success backup/S3 verification incomplete; leaving instance untouched (set DESTROY_ON_BACKUP_FAILURE=yes to override)"
       CLEANUP_STATUS=refused_verification_failed
       return 0
@@ -291,6 +301,7 @@ write_report() {
     echo "instance_id: $INSTANCE_ID"
     echo "instance_label: $INSTANCE_LABEL"
     echo "outcome: $OUTCOME"
+    echo "pre_evaluation_training_backup: $TRAINING_BACKUP"
     echo "failure_reason: ${FAILURE_REASON:-none}"
     echo "run_name: ${RUN_NAME:-unknown}"
     if [ "$BENCHMARK_MODE" = dataloader ]; then
@@ -368,6 +379,9 @@ on_exit() {
       log "observed best-effort backup-final-succeeded"
     else
       log "best-effort final sync not observed"
+      if [ "$TRAINING_BACKUP" = verified ]; then
+        PARTIAL_SYNC_FAILED=yes
+      fi
     fi
   fi
 
@@ -434,6 +448,13 @@ while true; do
     PREV_LOG="$LAST"
   fi
 
+  # The runner stays live across checkpoint verification and post-training evaluation.
+  PHASE=$(printf '%s\n' "$OUTPUT" | sed -n 's/^TRAINING_BACKUP=//p')
+  if [ -n "$PHASE" ] && [ "$PHASE" != "$TRAINING_BACKUP" ]; then
+    TRAINING_BACKUP="$PHASE"
+    log "optimizer complete; pre-evaluation training backup: $TRAINING_BACKUP"
+  fi
+
   # A conflicting failure marker must never bypass final checkpoint verification.
   if [ "$COMPLETED" = yes ]; then
     TERMINAL_CONFIRMED=yes
@@ -443,7 +464,11 @@ while true; do
   if [ "$FAILED" = yes ]; then
     TERMINAL_CONFIRMED=yes
     OUTCOME=failure
-    FAILURE_REASON="state/failed marker present"
+    case "$TRAINING_BACKUP" in
+      verified) FAILURE_REASON="post-training evaluation or finalization failed; training snapshots verified" ;;
+      pending) FAILURE_REASON="training complete but checkpoint backup not verified" ;;
+      *) FAILURE_REASON="state/failed marker present" ;;
+    esac
     break
   fi
 

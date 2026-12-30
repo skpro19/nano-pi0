@@ -3,6 +3,7 @@
 from pathlib import Path
 import runpy
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,26 @@ class TrainCliTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 runpy.run_path(script, run_name="__main__")
             load.assert_called_once_with(path="requested.yaml")
+
+    def test_backup_gate_requires_matching_run(self):
+        """Exercise both sides of the trainer's marker handshake without a rental."""
+        for reply in ("test-run", "different-run", None):
+            with self.subTest(reply=reply), TemporaryDirectory() as temp:
+                directory = Path(temp)
+
+                def respond(_):
+                    self.assertEqual((directory / "training-completed").read_text(), "test-run\n")
+                    if reply is None:
+                        (directory / "backup-failed").touch()
+                    else:
+                        (directory / "training-backup-verified").write_text(reply + "\n")
+
+                with patch.object(train, "sleep", side_effect=respond):
+                    if reply == "test-run":
+                        train.wait_for_training_backup(directory=directory, run_id="test-run")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "backup"):
+                            train.wait_for_training_backup(directory=directory, run_id="test-run")
 
     def test_main_forwards_resume_path(self):
         """Pass the exact requested checkpoint through to training."""

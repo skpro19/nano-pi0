@@ -249,6 +249,14 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.load_settings(vlm_feature_cache=features)
 
+    def test_rollouts_require_checkpoint_production(self):
+        """Reject a schedule that could not provide a final snapshot to score."""
+        settings = make_settings()
+        settings["rollout"]["enabled"] = True
+        settings["checkpoint"]["enabled"] = False
+        with self.assertRaisesRegex(ValueError, "checkpoint.enabled"):
+            self.load_mapping(settings)
+
     def test_rollout_steps_are_bounded_by_configured_chunk_size(self):
         """The chunk limit is inclusive and applies even when rollout is disabled."""
         settings = make_settings()

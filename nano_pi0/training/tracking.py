@@ -31,6 +31,7 @@ class WandbWriter:
         self.pending = {}
         # A resumed run suppresses replayed rows at or below this cloud/checkpoint step.
         self.last_committed_step = last_committed_step
+        self._rollout_summary_defined = False
         self.train = _ScalarStream(
             split="train", pending=self.pending, tensorboard=tensorboard.train if tensorboard else None,
         )
@@ -50,6 +51,14 @@ class WandbWriter:
             return
         self.run.log(row)
         self.last_committed_step = step
+
+    def log_evaluation(self, *, step, metrics):
+        """Append historical rollout scalars without replaying an optimizer history row."""
+        if not self._rollout_summary_defined:
+            self.run.define_metric("rollout/overall/success_rate", step_metric="global_step", summary="max,last")
+            self._rollout_summary_defined = True
+        # global_step is a custom chart axis. W&B's internal step must keep increasing.
+        self.run.log({**metrics, "global_step": step})
 
 
 def _cloud_last_global_step(*, wandb, run):

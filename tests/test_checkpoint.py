@@ -116,7 +116,11 @@ class CheckpointTests(unittest.TestCase):
                 "action_chunk_size": 1,
                 "action_expert": {"d_model": 2, "nhead": 1, "num_layers": 1},
             },
-            "rollout": {"enabled": False, "num_evaluations": 2},
+            "rollout": {
+                "enabled": False,
+                "num_evaluations": 2,
+                "num_action_steps": 10,
+            },
             "learning_rate": 0.001,
             "vlm": {"revision": "snapshot"},
             "vlm_feature_cache": {
@@ -195,7 +199,7 @@ class CheckpointTests(unittest.TestCase):
             ],
         )
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 16)
+        self.assertEqual(state["format_version"], 17)
         self.assertEqual(state["global_step"], 7)
         self.assertTrue(state["completed"])
         for removed in (
@@ -317,7 +321,7 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 16)
+        self.assertEqual(state["format_version"], 17)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "train_loss",
@@ -327,10 +331,32 @@ class CheckpointTests(unittest.TestCase):
         for key in ("batches_in_epoch", "epoch_start_generators", "rollout_pending"):
             self.assertNotIn(key, state)
         self.assertEqual(set(state["episode_split"]), {"train", "validation", "fingerprint"})
-        state["format_version"] = 15
+        state["format_version"] = 16
         torch.save(state, path)
         with patch("nano_pi0.inference.NanoPi0") as policy:
             with self.assertRaisesRegex(ValueError, "format_version"):
+                load_policy(ckpt_path=path)
+            policy.assert_not_called()
+
+    def test_checkpoint_requires_valid_refinement_steps(self):
+        """Reject missing or invalid refinement counts before model allocation."""
+        self.config["tensorboard"]["enabled"] = False
+        self.train(num_steps=1)
+        path = self.latest()
+        complete = torch.load(path, weights_only=True)
+        for value in (None, True, 0, -1, 1.5, "10"):
+            state = copy.deepcopy(complete)
+            state["config"]["rollout"]["num_action_steps"] = value
+            torch.save(state, path)
+            with self.subTest(value=value), patch("nano_pi0.inference.NanoPi0") as policy:
+                with self.assertRaisesRegex(ValueError, "rollout.num_action_steps"):
+                    load_policy(ckpt_path=path)
+                policy.assert_not_called()
+        state = copy.deepcopy(complete)
+        del state["config"]["rollout"]["num_action_steps"]
+        torch.save(state, path)
+        with patch("nano_pi0.inference.NanoPi0") as policy:
+            with self.assertRaisesRegex(ValueError, "rollout.num_action_steps"):
                 load_policy(ckpt_path=path)
             policy.assert_not_called()
 
@@ -340,7 +366,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 16, "config": config}, path)
+            torch.save({"format_version": 17, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 
@@ -481,7 +507,7 @@ class CheckpointTests(unittest.TestCase):
         bad_path = self.root / "bad.pt"
         cases = []
         old_format = dict(complete)
-        old_format["format_version"] = 15
+        old_format["format_version"] = 16
         cases.append((old_format, "format_version"))
         missing_optimizer = dict(complete)
         del missing_optimizer["optimizer"]

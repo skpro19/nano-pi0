@@ -59,6 +59,7 @@ class BatchInferenceTests(unittest.TestCase):
                         instructions=[prompts[row]],
                         robot_states=states[[row]],
                         cam_obs=tuple(cam[[row]] for cam in cameras),
+                        num_action_steps=2,
                     )
                     expected[step, row] = (model.initial_noise.pop(), actions)
 
@@ -70,6 +71,7 @@ class BatchInferenceTests(unittest.TestCase):
                 robot_states=states[rows],
                 cam_obs=tuple(cam[rows] for cam in cameras),
                 generators=[generators[row] for row in rows],
+                num_action_steps=2,
             )
             noise, chunks = zip(*(expected[step, row] for row in rows))
             self.assertEqual(model.encodings, step + 1)
@@ -85,4 +87,5 @@ class BatchInferenceTests(unittest.TestCase):
                 robot_states=torch.zeros(2, ROBOT_STATE_DIM),
                 cam_obs=(),
                 generators=[torch.Generator()],
+                num_action_steps=1,
             )

@@ -13,7 +13,7 @@ import torch
 from nano_pi0 import batch_inference, rollout_parallel
 
 
-_SETTINGS = {"execute_action_steps": 10, "max_env_steps": 300}
+_SETTINGS = {"execute_action_steps": 10, "max_env_steps": 300, "num_action_steps": 10}
 
 
 def _job(index):
@@ -71,7 +71,9 @@ class ParallelRolloutsTest(unittest.TestCase):
             expected = [torch.Generator().manual_seed(job["policy_seed"]) for job in jobs]
             batches = []
 
-            def predict(*, policy, instructions, robot_states, cam_obs, generators):
+            def predict(*, policy, instructions, robot_states, cam_obs, generators,
+                        num_action_steps):
+                self.assertEqual(num_action_steps, 10)
                 batches.append(len(instructions))
                 for row, name in enumerate(instructions):
                     index = int(name)
@@ -108,7 +110,8 @@ class ParallelRolloutsTest(unittest.TestCase):
                             replies.extend([("inputs", width), ("done", (True, 1, "success"))])
                         slot.recv.side_effect = replies
 
-                    def predict(*, policy, batch, action_steps):
+                    def predict(*, policy, batch, action_steps, num_action_steps):
+                        self.assertEqual(num_action_steps, 10)
                         return np.array([np.full((action_steps, 2), i, dtype=np.float32) for i, _ in batch])
 
                     with (
@@ -128,7 +131,7 @@ class ParallelRolloutsTest(unittest.TestCase):
     def test_worker_honors_configured_step_limits(self):
         """Stop mid-prefix at max_env_steps instead of executing extra actions."""
         env = _Environment(0)
-        settings = {"execute_action_steps": 3, "max_env_steps": 5}
+        settings = {"execute_action_steps": 3, "max_env_steps": 5, "num_action_steps": 10}
 
         class Connection:
             def send(self, message):

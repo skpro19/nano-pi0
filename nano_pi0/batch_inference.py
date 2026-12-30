@@ -15,7 +15,8 @@ def predict_batch(
     instructions: list[str],
     robot_states: torch.Tensor,
     cam_obs: tuple[torch.Tensor, ...],
-    generators: Sequence[torch.Generator]) -> torch.Tensor:
+    generators: Sequence[torch.Generator],
+    num_action_steps: int) -> torch.Tensor:
     """Predict one chunk per row using its persistent generator on the policy device."""
     batch_size = robot_states.shape[0]
     if not batch_size or len(generators) != batch_size:
@@ -34,5 +35,6 @@ def predict_batch(
         instructions=instructions,
         robot_states=robot_states,
         cam_obs=cam_obs,
+        num_action_steps=num_action_steps,
         initial_noise=noise,
     )

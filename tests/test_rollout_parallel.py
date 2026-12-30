@@ -70,7 +70,7 @@ class StateIndexDispatchTests(unittest.TestCase):
             result = rollout_parallel._run_trial(
                 connection=_Connection(),
                 job=job,
-                settings={"execute_action_steps": 1, "max_env_steps": 5},
+                settings={"execute_action_steps": 1, "max_env_steps": 5, "num_action_steps": 2},
             )
         self.assertEqual(opened, [("pick_demo.hdf5", 2)])
         self.assertEqual(result, (True, 1, "success"))

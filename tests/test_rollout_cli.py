@@ -17,7 +17,7 @@ def _checkpoint_state():
                 "root": "datasets/libero_spatial",
                 "tasks": ["task_a", "task_b"],
             },
-            "rollout": {"seed": 7},
+            "rollout": {"seed": 7, "num_action_steps": 10},
         },
     }
 
@@ -36,6 +36,14 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(args.episode, "demo_0")
         self.assertEqual(args.execute_steps, 10)
         self.assertEqual(args.max_steps, 220)
+        self.assertIsNone(args.num_action_steps)
+
+    def test_num_action_steps_override(self):
+        args = rollout_cli.parse_args(argv=[
+            "--checkpoint", "best.pt",
+            "--num-action-steps", "5",
+        ])
+        self.assertEqual(args.num_action_steps, 5)
         self.assertIsNone(args.episodes_per_task)
         self.assertIsNone(args.task)
 
@@ -112,9 +120,10 @@ class SuiteRunnerTests(unittest.TestCase):
             opened.append((demo_file, state_index, libero_checkout))
             yield demo_file, state_index, {}
 
-        def fake_run_episode(*, env, instruction, obs, policy, execute_action_steps,
-                             max_env_steps, viewer):
-            runs.append((env, instruction, execute_action_steps, max_env_steps, viewer))
+        def fake_run_episode(*, env, instruction, obs, policy, num_action_steps,
+                             execute_action_steps, max_env_steps, viewer):
+            runs.append((env, instruction, num_action_steps, execute_action_steps,
+                         max_env_steps, viewer))
             return env == "b.hdf5", 4, "success"
 
         stream = io.StringIO()
@@ -129,6 +138,7 @@ class SuiteRunnerTests(unittest.TestCase):
                 checkpoint_state=_checkpoint_state(),
                 episodes_per_task=2,
                 seed=7,
+                num_action_steps=5,
                 execute_action_steps=10,
                 max_env_steps=220,
                 libero_checkout=Path("libero"),
@@ -147,10 +157,10 @@ class SuiteRunnerTests(unittest.TestCase):
             ("a.hdf5", 2, Path("libero")),
         ])
         self.assertEqual(runs, [
-            ("b.hdf5", 4, 10, 220, None),
-            ("a.hdf5", 0, 10, 220, None),
-            ("b.hdf5", 1, 10, 220, None),
-            ("a.hdf5", 2, 10, 220, None),
+            ("b.hdf5", 4, 5, 10, 220, None),
+            ("a.hdf5", 0, 5, 10, 220, None),
+            ("b.hdf5", 1, 5, 10, 220, None),
+            ("a.hdf5", 2, 5, 10, 220, None),
         ])
         output = stream.getvalue()
         self.assertIn("currently rolling out => task_b\ntask_b ==> [1 / 2]\n", output)
@@ -182,6 +192,7 @@ class SuiteRunnerTests(unittest.TestCase):
                 checkpoint_state=_checkpoint_state(),
                 episodes_per_task=1,
                 seed=7,
+                num_action_steps=10,
                 execute_action_steps=10,
                 max_env_steps=220,
                 libero_checkout=Path("libero"),
@@ -204,6 +215,7 @@ class SuiteRunnerTests(unittest.TestCase):
                 checkpoint_state=_checkpoint_state(),
                 episodes_per_task=1,
                 seed=7,
+                num_action_steps=10,
                 execute_action_steps=10,
                 max_env_steps=220,
                 libero_checkout=Path("libero"),
@@ -243,6 +255,7 @@ class SuiteRunnerTests(unittest.TestCase):
                 checkpoint_state=_checkpoint_state(),
                 episodes_per_task=1,
                 seed=7,
+                num_action_steps=10,
                 execute_action_steps=10,
                 max_env_steps=220,
                 libero_checkout=Path("libero"),
@@ -263,9 +276,10 @@ class SingleReplayTests(unittest.TestCase):
             opened.append((demo_file, episode_name, libero_checkout))
             yield "env", "instruction", {"obs": 1}
 
-        def fake_run_episode(*, env, instruction, obs, policy, execute_action_steps,
-                             max_env_steps, viewer):
-            runs.append((env, instruction, obs, execute_action_steps, max_env_steps))
+        def fake_run_episode(*, env, instruction, obs, policy, num_action_steps,
+                             execute_action_steps, max_env_steps, viewer):
+            runs.append((env, instruction, obs, num_action_steps, execute_action_steps,
+                         max_env_steps))
             return True, 5, "success"
 
         args = SimpleNamespace(
@@ -284,10 +298,11 @@ class SingleReplayTests(unittest.TestCase):
             status = rollout_cli._run_single(
                 args=args,
                 policy={"task_files": _task_files()},
+                num_action_steps=10,
             )
         self.assertEqual(status, 0)
         self.assertEqual(opened, [(Path("custom.hdf5"), "demo_3", Path("libero"))])
-        self.assertEqual(runs, [("env", "instruction", {"obs": 1}, 10, 220)])
+        self.assertEqual(runs, [("env", "instruction", {"obs": 1}, 10, 10, 220)])
 
 
 class MainTests(unittest.TestCase):
@@ -299,6 +314,7 @@ class MainTests(unittest.TestCase):
             episode="demo_0",
             episodes_per_task=2,
             seed=None,
+            num_action_steps=None,
             execute_steps=10,
             max_steps=220,
             viewer=False,
@@ -308,9 +324,14 @@ class MainTests(unittest.TestCase):
         with (
             patch.object(rollout_cli, "parse_args", return_value=args),
             patch.object(rollout_cli.torch.cuda, "is_available", return_value=True),
-            patch.object(rollout_cli, "load_policy",
-                         return_value={"task_files": _task_files()}) as load,
-            patch.object(rollout_cli, "read_checkpoint", return_value=_checkpoint_state()),
+            patch.object(
+                rollout_cli,
+                "load_policy",
+                return_value={
+                    "task_files": _task_files(),
+                    "config": _checkpoint_state()["config"],
+                },
+            ) as load,
             patch.object(rollout_cli, "run_suite", return_value=results) as suite,
         ):
             status = rollout_cli.main()
@@ -318,6 +339,7 @@ class MainTests(unittest.TestCase):
         load.assert_called_once_with(ckpt_path=Path("best.pt"), device=rollout_cli.torch.device("cuda"))
         self.assertEqual(suite.call_args.kwargs["task"], "task_b")
         self.assertEqual(suite.call_args.kwargs["seed"], 7)
+        self.assertEqual(suite.call_args.kwargs["num_action_steps"], 10)
         self.assertEqual(suite.call_args.kwargs["max_env_steps"], 220)
 
     def test_suite_rejects_demo_file_override(self):
@@ -328,6 +350,7 @@ class MainTests(unittest.TestCase):
             episode="demo_0",
             episodes_per_task=1,
             seed=7,
+            num_action_steps=None,
             execute_steps=10,
             max_steps=220,
             viewer=False,
@@ -336,7 +359,14 @@ class MainTests(unittest.TestCase):
         with (
             patch.object(rollout_cli, "parse_args", return_value=args),
             patch.object(rollout_cli.torch.cuda, "is_available", return_value=True),
-            patch.object(rollout_cli, "load_policy", return_value={"task_files": _task_files()}),
+            patch.object(
+                rollout_cli,
+                "load_policy",
+                return_value={
+                    "task_files": _task_files(),
+                    "config": _checkpoint_state()["config"],
+                },
+            ),
             self.assertRaisesRegex(ValueError, "--demo-file"),
         ):
             rollout_cli.main()

@@ -88,8 +88,8 @@ class RolloutTests(unittest.TestCase):
             ]
 
         settings = dict(
-            trials_per_task=2, seed=7, execute_action_steps=1, max_env_steps=9,
-            num_envs=4, batch_size=2,
+            trials_per_task=2, seed=7, execute_action_steps=1, num_action_steps=2,
+            max_env_steps=9, num_envs=4, batch_size=2,
         )
         python_state = random.getstate()
         numpy_state = np.random.get_state()
@@ -135,8 +135,8 @@ class RolloutTests(unittest.TestCase):
         model.train()
         task_files = {"pick": Path("pick_demo.hdf5")}
         settings = dict(
-            trials_per_task=3, seed=7, execute_action_steps=1, max_env_steps=9,
-            num_envs=16, batch_size=16,
+            trials_per_task=3, seed=7, execute_action_steps=1, num_action_steps=2,
+            max_env_steps=9, num_envs=16, batch_size=16,
         )
         jobs = _rollout_jobs(task_files=task_files, settings=settings)
         opened = []
@@ -148,6 +148,7 @@ class RolloutTests(unittest.TestCase):
 
         def run_episode(*, env, **kwargs):
             self.assertFalse(model.training)
+            self.assertEqual(kwargs["num_action_steps"], 2)
             job = jobs[env]
             self.assertEqual(
                 random.random(),

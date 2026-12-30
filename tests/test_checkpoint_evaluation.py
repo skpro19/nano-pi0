@@ -55,6 +55,7 @@ def make_config(
             "batch_size": 4,
             "max_env_steps": 20,
             "execute_action_steps": 10,
+            "num_action_steps": 10,
             "seed": seed,
         },
         "validation": {"enabled": True, "fraction": 0.1, "every_n_steps": 200},
@@ -77,7 +78,7 @@ def make_checkpoint(
     run_id="train-run",
     completed=False):
     state = {
-        "format_version": 16,
+        "format_version": 17,
         "run_id": run_id,
         "global_step": step,
         "config": config or make_config(),
@@ -183,6 +184,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(checkpoints[0]["summary"]["overall"]["success_rate"], 0.5)
         self.assertAlmostEqual(checkpoints[1]["summary"]["overall"]["success_rate"], 1.0)
         self.assertEqual(checkpoints[0]["protocol"]["trials_per_task"], 2)
+        self.assertEqual(checkpoints[0]["protocol"]["num_action_steps"], 10)
         lines = (run_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 8)
         self.assertIn("checkpoint_sha256", lines[0])

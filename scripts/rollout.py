@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nano_pi0.inference import load_policy
 from nano_pi0.libero_demo import live_viewer
 from nano_pi0.rollout import DEFAULT_LIBERO_CHECKOUT, open_benchmark_episode, open_episode, run_episode
-from nano_pi0.training.checkpoint import read_checkpoint
 from nano_pi0.training.rollout import _rollout_jobs
 
 
@@ -33,6 +32,8 @@ def parse_args(*, argv: list[str] | None = None):
                         help="run this many official benchmark episodes for every configured task")
     parser.add_argument("--seed", type=int,
                         help="suite seed for benchmark trial seeds (default: checkpoint rollout seed)")
+    parser.add_argument("--num-action-steps", type=int, default=None,
+                        help="flow-matching refinement steps per chunk (default: checkpoint rollout.num_action_steps)")
     parser.add_argument("--execute-steps", type=int, default=10,
                         help="actions to execute per predicted chunk (default: 10)")
     parser.add_argument("--max-steps", type=int, default=220,
@@ -86,6 +87,7 @@ def run_suite(
     checkpoint_state,
     episodes_per_task,
     seed,
+    num_action_steps,
     execute_action_steps,
     max_env_steps,
     libero_checkout,
@@ -117,6 +119,7 @@ def run_suite(
                     obs=observation,
                     instruction=instruction,
                     policy=policy,
+                    num_action_steps=num_action_steps,
                     execute_action_steps=execute_action_steps,
                     max_env_steps=max_env_steps,
                     viewer=viewer,
@@ -149,7 +152,7 @@ def run_suite(
     return results
 
 
-def _run_single(*, args, policy):
+def _run_single(*, args, policy, num_action_steps):
     """Run one selected LIBERO episode from the chosen checkpoint and state."""
     task_files = policy["task_files"]
     task = args.task or next(iter(task_files))
@@ -167,6 +170,7 @@ def _run_single(*, args, policy):
                 obs=observation,
                 instruction=instruction,
                 policy=policy,
+                num_action_steps=num_action_steps,
                 execute_action_steps=args.execute_steps,
                 max_env_steps=args.max_steps,
                 viewer=viewer,
@@ -182,18 +186,24 @@ def main():
     if not torch.cuda.is_available():
         raise ValueError("CUDA is not available")
     policy = load_policy(ckpt_path=args.checkpoint, device=torch.device("cuda"))
+    config = policy["config"]
+    num_action_steps = (
+        args.num_action_steps
+        if args.num_action_steps is not None
+        else config["rollout"]["num_action_steps"]
+    )
     if args.episodes_per_task is None:
-        return _run_single(args=args, policy=policy)
+        return _run_single(args=args, policy=policy, num_action_steps=num_action_steps)
 
     if args.demo_file is not None:
         raise ValueError("--demo-file applies only to single-episode mode")
-    checkpoint_state = read_checkpoint(args.checkpoint)
-    seed = args.seed if args.seed is not None else checkpoint_state["config"]["rollout"]["seed"]
+    seed = args.seed if args.seed is not None else config["rollout"]["seed"]
     results = run_suite(
         policy=policy,
-        checkpoint_state=checkpoint_state,
+        checkpoint_state={"config": config},
         episodes_per_task=args.episodes_per_task,
         seed=seed,
+        num_action_steps=num_action_steps,
         execute_action_steps=args.execute_steps,
         max_env_steps=args.max_steps,
         libero_checkout=args.libero_checkout,

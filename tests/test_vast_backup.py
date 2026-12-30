@@ -485,7 +485,7 @@ fi
             'wandb:\n  enabled: false\n'
             'dataset:\n  root: datasets/libero_spatial\n  tasks: [task_a, task_b]\n'
             f'rollout:\n  enabled: true\n  num_evaluations: {budget}\n  trials_per_task: 2\n  seed: 42\n'
-            '  num_envs: 2\n  batch_size: 2\n  max_env_steps: 20\n  execute_action_steps: 5\n'
+            '  num_envs: 2\n  batch_size: 2\n  max_env_steps: 20\n  execute_action_steps: 5\n  num_action_steps: 5\n'
         )
 
     def _write_evaluation_fixture(self, *, run_name='run', steps=(21, 42), mutate=None):
@@ -496,7 +496,7 @@ fi
         (self.latest.parent / 'step_00000001.pt').write_bytes(b'early safety save')
         protocol = {
             'trials_per_task': 2, 'seed': 42, 'num_envs': 2, 'batch_size': 2,
-            'max_env_steps': 20, 'execute_action_steps': 5,
+            'max_env_steps': 20, 'execute_action_steps': 5, 'num_action_steps': 5,
         }
         manifest_records = []
         result_records = []

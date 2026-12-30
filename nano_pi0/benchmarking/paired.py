@@ -24,6 +24,7 @@ from nano_pi0.benchmarking.paired_core import (
     REQUIRED_ACTION_CHUNK_SIZE,
     REQUIRED_EXECUTE_ACTION_STEPS,
     REQUIRED_MAX_ENV_STEPS,
+    REQUIRED_NUM_ACTION_STEPS,
     STARTS_PER_TASK,
     TIE_RULE,
     TREATMENT_BATCH_SIZE,
@@ -86,6 +87,11 @@ def _validate_jobs(*, jobs, config):
         raise ValueError("Expected a 300-step episode cap")
     if rollout["execute_action_steps"] != REQUIRED_EXECUTE_ACTION_STEPS:
         raise ValueError("Expected 20-action executed prefixes")
+    if (
+        type(rollout["num_action_steps"]) is not int
+        or rollout["num_action_steps"] != REQUIRED_NUM_ACTION_STEPS
+    ):
+        raise ValueError("Expected 10-action refinement steps")
     if rollout["trials_per_task"] != TRIALS_PER_TASK:
         raise ValueError(f"Expected {TRIALS_PER_TASK} trials per task")
     tasks = config["dataset"]["tasks"]
@@ -206,6 +212,7 @@ def build_protocol(
         "base_seeds": list(seeds),
         "block_order_seed": block_order_seed,
         "trials_per_task": TRIALS_PER_TASK,
+        "num_action_steps": REQUIRED_NUM_ACTION_STEPS,
         "expected_trials": EXPECTED_TRIALS,
         "warmup_note": "one identical full-settings single-job warmup per method per checkpoint, outside timed trials",
         "tie_rule": TIE_RULE,

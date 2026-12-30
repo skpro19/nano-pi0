@@ -47,6 +47,7 @@ def make_settings(**overrides):
             "num_envs": 4,
             "batch_size": 4,
             "execute_action_steps": 1,
+            "num_action_steps": 2,
             "max_env_steps": 10,
             "seed": 42,
         },
@@ -93,7 +94,6 @@ class ConfigTests(unittest.TestCase):
         """Keep benchmark logging local and preserve each workload's reporting interval."""
         for filename, interval in (
             ("train.yaml", 10),
-            ("vast-smoke.yaml", 1),
             ("vast-train.yaml", 10),
             ("vast-train-single-task.yaml", 1),
             ("benchmark-followup.yaml", 1),
@@ -128,6 +128,7 @@ class ConfigTests(unittest.TestCase):
             ("rollout", "seed"),
             ("rollout", "num_evaluations"),
             ("rollout", "trials_per_task"),
+            ("rollout", "num_action_steps"),
             ("rollout", "num_envs"),
             ("rollout", "batch_size"),
             ("checkpoint", "save_dir"),
@@ -330,6 +331,8 @@ class ConfigTests(unittest.TestCase):
             ("enabled", 1), ("trials_per_task", 0),
             ("num_evaluations", 0), ("num_evaluations", True), ("num_evaluations", 1.5),
             ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
+            ("num_action_steps", 0), ("num_action_steps", True),
+            ("num_action_steps", 1.5),
             ("num_envs", 0), ("num_envs", -1), ("num_envs", 2.5), ("num_envs", True),
             ("batch_size", 0), ("batch_size", True),
         ]:

@@ -431,6 +431,7 @@ class FeatureCacheTests(unittest.TestCase):
                 "num_envs": 4,
                 "batch_size": 4,
                 "execute_action_steps": 1,
+                "num_action_steps": 2,
                 "max_env_steps": 10,
                 "seed": 42,
             },
@@ -459,7 +460,7 @@ class FeatureCacheTests(unittest.TestCase):
             run_training(config=config, device=torch.device("cpu"))
         latest, = (self.root / "checkpoints").glob("*/latest.pt")
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 16)
+        self.assertEqual(state["format_version"], 17)
         self.assertEqual(state["feature_identity"], cache.identity)
         self.assertEqual(state["global_step"], 2)
 

@@ -17,6 +17,7 @@ EXPECTED_TRIALS = 40
 REQUIRED_ACTION_CHUNK_SIZE = 50
 REQUIRED_MAX_ENV_STEPS = 300
 REQUIRED_EXECUTE_ACTION_STEPS = 20
+REQUIRED_NUM_ACTION_STEPS = 10
 METHODS = ("sequential", "batched")
 JOB_KEYS = ("task", "episode", "repeat", "env_seed", "policy_seed")
 TIE_RULE = "highest score, then higher checkpoint global_step, then checkpoint name"

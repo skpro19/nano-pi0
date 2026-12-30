@@ -165,6 +165,7 @@ def run_episode(
     obs: dict[str, Any],
     instruction: str,
     policy: dict[str, Any],
+    num_action_steps: int,
     execute_action_steps: int = 10,
     max_env_steps: int = 300,
     viewer: Any = None):
@@ -184,7 +185,8 @@ def run_episode(
             policy=policy,
             instructions=instructions,
             robot_states=robot_states,
-            cam_obs=cam_obs
+            cam_obs=cam_obs,
+            num_action_steps=num_action_steps,
         )
 
         if not torch.isfinite(pred_actions).all():

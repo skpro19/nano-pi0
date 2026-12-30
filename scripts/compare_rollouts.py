@@ -47,6 +47,7 @@ def sequential(*, policy, jobs, settings):
             torch.manual_seed(job['policy_seed'])
             success, steps, reason = run_episode(
                 env=env, instruction=text, obs=obs, policy=policy,
+                num_action_steps=settings['num_action_steps'],
                 execute_action_steps=settings['execute_action_steps'], max_env_steps=settings['max_env_steps'],
             )
         results.append({**job, 'success': success, 'steps': steps, 'exit_reason': reason})

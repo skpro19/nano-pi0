@@ -26,6 +26,7 @@ EVALUATION_ROLLOUT_KEYS = (
     "batch_size",
     "max_env_steps",
     "execute_action_steps",
+    "num_action_steps",
     "seed",
 )
 CHECKPOINT_FILENAME = re.compile(r"^step_(\d{8})\.pt$")

@@ -37,7 +37,7 @@ def _state(*, config, step=9200, shift=0.0):
         for start in range(5)
     ]
     return {
-        "format_version": 16,
+        "format_version": 17,
         "run_id": config["run_id"],
         "global_step": step,
         "val_loss": 0.47,
@@ -189,6 +189,14 @@ class EvaluationConfigTests(unittest.TestCase):
             bad = yaml.safe_load(yaml.safe_dump(raw))
             bad["rollout"]["max_env_steps"] = 10
             with self.assertRaisesRegex(ValueError, "rollout settings"):
+                evaluation.load_evaluation_config(path=write(bad))
+            bad = yaml.safe_load(yaml.safe_dump(raw))
+            bad["rollout"]["num_action_steps"] = 5
+            with self.assertRaisesRegex(ValueError, "rollout settings"):
+                evaluation.load_evaluation_config(path=write(bad))
+            bad = yaml.safe_load(yaml.safe_dump(raw))
+            bad["rollout"]["num_action_steps"] = 10.0
+            with self.assertRaisesRegex(ValueError, "rollout.num_action_steps"):
                 evaluation.load_evaluation_config(path=write(bad))
             bad = yaml.safe_load(yaml.safe_dump(raw))
             bad["unexpected"] = 1
@@ -414,6 +422,7 @@ class EvaluationBackupTests(unittest.TestCase):
             "base_seeds": raw["base_seeds"],
             "block_order_seed": raw["block_order_seed"],
             "trials_per_task": 10,
+            "num_action_steps": 10,
             "expected_trials": 40,
             "warmup_note": (
                 "one identical full-settings single-job warmup per method per checkpoint, "
@@ -677,6 +686,18 @@ class EvaluationBackupTests(unittest.TestCase):
             wrong_step = backup.verify(run_name="run", expected_step=42, proof=proof)
         self.assertIn("proof mode required", wrong_mode["checkpoints"])
         self.assertIn("step target 0", wrong_step["checkpoints"])
+
+        protocol_path = self.source / "protocol.json"
+        protocol = json.loads(protocol_path.read_text(encoding="utf-8"))
+        protocol["num_action_steps"] = 10.0
+        protocol["fingerprint"] = backup._protocol_fingerprint(protocol)
+        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
+        float_proof = {**proof, "protocol_sha256": backup.digest(protocol_path)}
+        with self._patches():
+            failed_float = backup.verify(
+                run_name="run", expected_step=0, proof=float_proof,
+            )
+        self.assertIn("protocol frozen settings mismatch", failed_float["checkpoints"])
 
     def test_final_proof_requires_evaluation_artifacts(self):
         (self.source / "evaluation.json").unlink()

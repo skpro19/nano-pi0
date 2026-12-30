@@ -32,6 +32,7 @@ def _config():
             "trials_per_task": 10,
             "max_env_steps": 300,
             "execute_action_steps": 20,
+            "num_action_steps": 10,
             "seed": 42,
         }
     }
@@ -380,8 +381,8 @@ class ScalingTests(unittest.TestCase):
             return [[[*column] for column in row] for _ in range(1)]
 
         def fake_run_episode(*, env, **kwargs):
-            rollout.predict_action_chunk(policy={"index": env}, marker="first")
-            rollout.predict_action_chunk(policy={"index": env}, marker="second")
+            rollout.predict_action_chunk(policy={"index": env}, marker="first", num_action_steps=10)
+            rollout.predict_action_chunk(policy={"index": env}, marker="second", num_action_steps=10)
             return False, 300, "step_limit"
 
         original_predict = rollout.predict_action_chunk
@@ -395,6 +396,7 @@ class ScalingTests(unittest.TestCase):
                     instruction="fake",
                     obs={},
                     policy=policy,
+                    num_action_steps=settings["num_action_steps"],
                 )
                 results.append({
                     **job,

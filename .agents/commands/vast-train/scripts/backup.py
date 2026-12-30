@@ -857,6 +857,8 @@ def _verify_evaluation(*, run_name: str, expected_step: int, proof: dict,
         and protocol.get("block_order_seed") == config.get("block_order_seed")
         and protocol.get("tolerances") == config.get("tolerances")
         and protocol.get("trials_per_task") == 10
+        and type(protocol.get("num_action_steps")) is int
+        and protocol.get("num_action_steps") == 10
         and protocol.get("expected_trials") == 40
         and protocol.get("warmup_note") == (
             "one identical full-settings single-job warmup per method per checkpoint, "

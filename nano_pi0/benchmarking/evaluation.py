@@ -26,7 +26,7 @@ CONFIG_KEYS = (
     "rollout",
 )
 CHECKPOINT_KEYS = ("name", "filename", "step", "sha256")
-ROLLOUT_KEYS = ("trials_per_task", "max_env_steps", "execute_action_steps")
+ROLLOUT_KEYS = ("trials_per_task", "max_env_steps", "execute_action_steps", "num_action_steps")
 NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
@@ -127,10 +127,14 @@ def load_evaluation_config(*, path):
         raise ValueError("vlm.revision must be a full lowercase 40-character commit SHA")
     rollout = raw["rollout"]
     _require_exact_keys(mapping=rollout, keys=ROLLOUT_KEYS, scope="rollout")
+    for key in ROLLOUT_KEYS:
+        if type(rollout[key]) is not int:
+            raise ValueError(f"rollout.{key} must be an integer")
     if (
         rollout["trials_per_task"] != paired.TRIALS_PER_TASK
         or rollout["max_env_steps"] != paired.REQUIRED_MAX_ENV_STEPS
         or rollout["execute_action_steps"] != paired.REQUIRED_EXECUTE_ACTION_STEPS
+        or rollout["num_action_steps"] != paired.REQUIRED_NUM_ACTION_STEPS
     ):
         raise ValueError("rollout settings must match the frozen paired study")
     config = dict(raw)

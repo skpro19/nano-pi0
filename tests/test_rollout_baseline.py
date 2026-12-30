@@ -22,6 +22,7 @@ class BenchmarkTest(unittest.TestCase):
         expected["rollout"]["enabled"] = True
         expected["rollout"]["max_env_steps"] = 300
         expected["rollout"]["execute_action_steps"] = 20
+        expected["vlm_feature_cache"]["enabled"] = False
         self.assertEqual(config, expected)
         self.assertTrue(config["validation"]["enabled"])
         self.assertEqual(config["validation"]["every_n_steps"], 200)

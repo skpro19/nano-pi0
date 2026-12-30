@@ -45,6 +45,7 @@ ROLLOUT_KEYS = (
     "batch_size",
     "max_env_steps",
     "execute_action_steps",
+    "num_action_steps",
     "seed",
 )
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
@@ -136,6 +137,11 @@ def validate_policy_config(config):
         raise ValueError("model.action_expert.d_model must be even")
     if expert["d_model"] % expert["nhead"]:
         raise ValueError("model.action_expert.d_model must be divisible by nhead")
+    rollout = config.get("rollout")
+    if not isinstance(rollout, dict) or "num_action_steps" not in rollout:
+        raise ValueError("Missing required policy config key(s): rollout.num_action_steps")
+    if type(rollout["num_action_steps"]) is not int or rollout["num_action_steps"] < 1:
+        raise ValueError("rollout.num_action_steps must be a positive integer")
 
 
 def validate_config(config):
@@ -202,6 +208,7 @@ def validate_config(config):
         "batch_size",
         "max_env_steps",
         "execute_action_steps",
+        "num_action_steps",
     ):
         if type(rollout[key]) is not int or rollout[key] < 1:
             raise ValueError(f"rollout.{key} must be a positive integer")

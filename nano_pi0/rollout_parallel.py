@@ -124,7 +124,7 @@ def _receive(*, connection, job):
     return kind, payload
 
 
-def _predict(*, policy, batch, action_steps):
+def _predict(*, policy, batch, action_steps, num_action_steps):
     """Combine singleton observations without combining the trials' random streams."""
     from nano_pi0.batch_inference import predict_batch
 
@@ -136,6 +136,7 @@ def _predict(*, policy, batch, action_steps):
         robot_states=torch.from_numpy(np.concatenate(states)),
         cam_obs=tuple(torch.from_numpy(np.concatenate(view)) for view in zip(*cameras, strict=True)),
         generators=list(generators),
+        num_action_steps=num_action_steps,
     )
     if actions.ndim != 3 or actions.shape[0] != len(batch) or actions.shape[1] < action_steps:
         raise ValueError(f"Invalid predicted action shape: {actions.shape}")
@@ -153,10 +154,11 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_firs
         or not 1 <= batch_size <= width
     ):
         raise ValueError("Expected a positive integer width and a batch_size between 1 and width")
-    for key in ("execute_action_steps", "max_env_steps"):
+    for key in ("execute_action_steps", "max_env_steps", "num_action_steps"):
         if type(settings[key]) is not int or settings[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     action_steps = settings["execute_action_steps"]
+    num_action_steps = settings["num_action_steps"]
     jobs = list(jobs)
     results = [dict(job) for job in jobs]
     pending = iter(enumerate(jobs))
@@ -204,7 +206,12 @@ def evaluate_parallel(*, policy, jobs, settings, width, batch_size, capture_firs
                         "batch_size": len(batch),
                         "job_indices": [active[slot][0] for slot in group],
                     })
-                prefixes.extend(_predict(policy=policy, batch=batch, action_steps=action_steps))
+                prefixes.extend(_predict(
+                    policy=policy,
+                    batch=batch,
+                    action_steps=action_steps,
+                    num_action_steps=num_action_steps,
+                ))
             for connection, prefix in zip(slots, prefixes, strict=True):
                 if capture_first:
                     # Index by trial, not slot: a worker can serve several jobs.

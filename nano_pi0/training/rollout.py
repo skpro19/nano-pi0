@@ -119,6 +119,7 @@ def evaluate_rollouts_sequential(*, model, normalizer, device, task_files, setti
                     instruction=instruction,
                     obs=obs,
                     policy=policy,
+                    num_action_steps=settings["num_action_steps"],
                     execute_action_steps=settings["execute_action_steps"],
                     max_env_steps=settings["max_env_steps"],
                 )

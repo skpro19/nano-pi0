@@ -48,6 +48,7 @@ def _state():
                 "trials_per_task": 10,
                 "max_env_steps": 300,
                 "execute_action_steps": 20,
+                "num_action_steps": 10,
                 "seed": 42,
             },
         },
@@ -143,6 +144,10 @@ class PairedProtocolTests(unittest.TestCase):
         state = _state()
         state["config"]["model"]["action_chunk_size"] = 10
         with self.assertRaisesRegex(ValueError, "50-action"):
+            paired.schedule_jobs(state=state, base_seed=43)
+        state = _state()
+        state["config"]["rollout"]["num_action_steps"] = 5
+        with self.assertRaisesRegex(ValueError, "refinement steps"):
             paired.schedule_jobs(state=state, base_seed=43)
         state = _state()
         state["episode_split"]["validation"] = state["episode_split"]["validation"][:16]
@@ -612,7 +617,8 @@ class BatchLogTests(unittest.TestCase):
         slots[0].recv.side_effect = [("inputs", 0), ("done", (True, 1, "success"))]
         slots[1].recv.side_effect = [("inputs", 1), ("done", (False, 300, "step_limit"))]
 
-        def predict(*, policy, batch, action_steps):
+        def predict(*, policy, batch, action_steps, num_action_steps):
+            self.assertEqual(num_action_steps, 10)
             return np.array([np.full((action_steps, 2), payload, dtype=np.float32) for payload, _ in batch])
 
         batch_log = []
@@ -623,7 +629,7 @@ class BatchLogTests(unittest.TestCase):
             results = scaling.rollout_parallel.evaluate_parallel(
                 policy={"device": "cpu"},
                 jobs=jobs,
-                settings={"execute_action_steps": 20, "max_env_steps": 300},
+                settings={"execute_action_steps": 20, "max_env_steps": 300, "num_action_steps": 10},
                 width=2,
                 batch_size=2,
                 capture_first=True,
@@ -647,14 +653,15 @@ class BatchLogTests(unittest.TestCase):
         settings = {
             "execute_action_steps": 20,
             "max_env_steps": 300,
+            "num_action_steps": 10,
         }
 
         def fake_predict(*, policy, **kwargs):
             return np.ones((1, 20, 7))
 
         def fake_run_episode(*, env, **kwargs):
-            rollout.predict_action_chunk(policy={"index": env})
-            rollout.predict_action_chunk(policy={"index": env})
+            rollout.predict_action_chunk(policy={"index": env}, num_action_steps=10)
+            rollout.predict_action_chunk(policy={"index": env}, num_action_steps=10)
             return False, 300, "step_limit"
 
         def fake_sequential(*, policy, jobs, settings):
@@ -665,6 +672,7 @@ class BatchLogTests(unittest.TestCase):
                     instruction="fake",
                     obs={},
                     policy=policy,
+                    num_action_steps=settings["num_action_steps"],
                 )
                 results.append({
                     **job,

@@ -32,6 +32,7 @@ def _config():
             "trials_per_task": 10,
             "max_env_steps": 300,
             "execute_action_steps": 20,
+            "num_action_steps": 10,
             "seed": 42,
         },
     }
@@ -43,7 +44,7 @@ def _checkpoint(*, shift=0.0, success_rate=0.475, step=9200, run_id="run"):
         "decoder.bias": torch.ones(2) + shift,
     }
     return {
-        "format_version": 16,
+        "format_version": 17,
         "run_id": run_id,
         "global_step": step,
         "val_loss": 0.47,

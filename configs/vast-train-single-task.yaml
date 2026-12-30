@@ -42,6 +42,7 @@ rollout:
   trials_per_task: 10  # Official LIBERO state indices 0–9.
   max_env_steps: 220
   execute_action_steps: 20
+  num_action_steps: 10
   seed: 42
 
 checkpoint:

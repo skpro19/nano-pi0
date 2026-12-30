@@ -47,6 +47,7 @@ def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda"))
     
     return {
         "model": model,
+        "config": ckpt["config"],
         "task_files": dataset_paths(ckpt["config"]["dataset"]),
         "normalizer": normalizer,
         "device": device
@@ -58,12 +59,12 @@ def predict_action_chunk(
     instructions: list[str],
     robot_states: torch.Tensor,
     cam_obs: tuple[torch.Tensor, ...],
-    num_action_steps: int = 10,
+    num_action_steps: int,
     initial_noise: torch.Tensor | None = None):
     """Predict denormalized actions, optionally starting from caller-sampled noise."""
     
-    if num_action_steps <= 0:
-        raise ValueError("num_action_steps must be greater than 0")
+    if type(num_action_steps) is not int or num_action_steps < 1:
+        raise ValueError("num_action_steps must be a positive integer")
 
     # unpack policy
     model = policy["model"]
@@ -154,7 +155,7 @@ if __name__ == "__main__":
     instructions = batch_0["instructions"]
     robot_states = batch_0["robot_states"]
     cam_obs  = tuple(batch_0["cameras"][obs_key] for obs_key in CAMERA_OBS_KEYS)
-    num_action_steps = 10
+    num_action_steps = policy["config"]["rollout"]["num_action_steps"]
 
     predictions = predict_action_chunk(policy=policy,
                                       instructions=instructions,

@@ -1,0 +1,71 @@
+batch_size: 32
+shuffle: true
+num_workers: 4
+pin_memory: true
+drop_last: false
+persistent_workers: true
+num_steps: 100000
+learning_rate: 0.0003
+seed: 42
+
+dataset:
+  root: datasets/libero_spatial
+  tasks:
+    - pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_in_the_top_drawer_of_the_wooden_cabinet_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_next_to_the_cookie_box_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_next_to_the_ramekin_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_cookie_box_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_wooden_cabinet_and_place_it_on_the_plate
+
+model:
+  action_chunk_size: 50
+  action_expert:
+    d_model: 128
+    nhead: 4
+    num_layers: 10
+
+vlm:
+  revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
+
+vlm_feature_cache:
+  enabled: true
+  directory: outputs/features
+  shard_rows: 4096
+  gpu_resident: true
+
+validation:
+  enabled: false
+  fraction: 0.1
+  every_n_steps: 200
+
+rollout:
+  enabled: true  # Score saved checkpoints after the final training backup is verified.
+  num_evaluations: 20
+  reuse_vlm: false  # Reload frozen SmolVLM2 per checkpoint unless profiling VLM reuse.
+  num_envs: 16
+  batch_size: 16
+  trials_per_task: 10  # Official LIBERO state indices 0–9 for each task.
+  max_env_steps: 220
+  execute_action_steps: 10
+  num_action_steps: 10
+  seed: 42
+
+checkpoint:
+  enabled: true
+  save_dir: outputs/checkpoints
+  save_every_n_steps: 200
+
+log_every_n_steps: 10
+
+tensorboard:
+  enabled: false
+  log_dir: outputs/tensorboard
+
+wandb:
+  enabled: true
+  project: nano-pi0

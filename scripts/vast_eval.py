@@ -349,8 +349,8 @@ def main(*, argv: list[str] | None = None) -> int:
             checkpoint_paths=local_checkpoints,
             output_dir=run_dir,
             device=torch.device("cuda"),
-            run_id="eval",
-            log_metrics=False,
+            run_id=run_name,
+            log_metrics=bool(config.get("wandb", {}).get("enabled", False)),
         )
         selection = select_checkpoint(results=outcome["results"])
         _atomic_write_json(

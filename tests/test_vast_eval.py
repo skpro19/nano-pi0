@@ -185,6 +185,53 @@ class VastEvalScriptTests(unittest.TestCase):
             diff = vast_eval._compare_trials(reference_dir=ref, candidate_dir=cand)
             self.assertEqual(diff, {"matched_keys": True, "trials": 2, "outcome_diffs": 1, "success_flips": 1})
 
+    def test_standard_eval_enables_wandb_logging_when_configured(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = _write_minimal_config(path=root / "train.yaml")
+            fake_ckpt = root / "step_00005000.pt"
+            fake_ckpt.write_bytes(b"ckpt")
+            seen = {}
+
+            def fake_eval(*, checkpoint_paths, output_dir, device, run_id, log_metrics):
+                seen["run_id"] = run_id
+                seen["log_metrics"] = log_metrics
+                return {
+                    "run_id": run_id,
+                    "run_dir": str(output_dir / run_id),
+                    "results": {
+                        "run_id": run_id,
+                        "protocol": {},
+                        "checkpoints": [{
+                            "checkpoint": str(fake_ckpt),
+                            "filename": fake_ckpt.name,
+                            "step": 5000,
+                            "sha256": "a" * 64,
+                            "protocol": {},
+                            "duration_sec": 10.0,
+                            "summary": {
+                                "overall": {"success_rate": 0.5, "successes": 1, "trials": 2},
+                                "per_task": {"t1": {"success_rate": 0.5, "successes": 1, "trials": 2}},
+                            },
+                        }],
+                    },
+                }
+
+            with (
+                patch.object(vast_eval, "_list_s3_snapshots", return_value=[(5000, fake_ckpt.name)]),
+                patch.object(vast_eval, "_download_checkpoints", return_value=[fake_ckpt]),
+                patch.object(vast_eval.torch.cuda, "is_available", return_value=True),
+                patch.object(vast_eval, "evaluate_checkpoints", side_effect=fake_eval),
+            ):
+                rc = vast_eval.main(argv=[
+                    "--config", str(config_path),
+                    "--source-run-id", "src-run",
+                    "--output-root", str(root / "out"),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(seen["log_metrics"])
+            self.assertTrue(seen["run_id"].startswith("eval-src-run-"))
+
 
 if __name__ == "__main__":
     unittest.main()

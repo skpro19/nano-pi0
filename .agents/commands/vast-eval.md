@@ -35,8 +35,10 @@ Add `--plan` to validate git, config, and arguments without Vast/AWS calls.
 - Before renting, the driver verifies `s3://nano-pi0/checkpoints/<run_id>/`
   contains at least one `step_XXXXXXXX.pt` snapshot.
 - Remote setup skips VLM feature-cache extraction completely and disables
-  TensorBoard/W&B; it still verifies the pinned repository commit, dataset,
-  LIBERO `.pruned_init` states, and pinned `SmolVLM2` snapshot.
+  TensorBoard; W&B logging is enabled for standard `/vast-eval` when
+  `wandb.enabled: true` in the config (and disabled for `--profile-rollouts`).
+  Setup still verifies the pinned repository commit, dataset, LIBERO
+  `.pruned_init` states, and pinned `SmolVLM2` snapshot.
 - The remote runner executes `scripts/vast_eval.py`, which downloads up to
   `rollout.num_evaluations` snapshots from S3, validates every checkpoint
   against `FORMAT_VERSION` before model allocation, and writes `protocol.json`,

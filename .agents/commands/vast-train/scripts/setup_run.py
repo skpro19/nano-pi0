@@ -367,7 +367,9 @@ def setup(
     state["tensorboard_enabled"] = dataloader_suite or (
         not evaluation_only and not rollout_eval and config["tensorboard"]["enabled"])
     state["wandb_enabled"] = (
-        not (evaluation_only or dataloader_suite or rollout_eval) and config["wandb"]["enabled"]
+        not (evaluation_only or dataloader_suite)
+        and not (rollout_eval and state.get("profile_rollouts"))
+        and config["wandb"]["enabled"]
     )
     transfer_secrets(journal=journal, run=run, wandb_enabled=state["wandb_enabled"])
     # Send only the pinned policy, never the production run's mutable latest file.

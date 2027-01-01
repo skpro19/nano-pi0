@@ -50,6 +50,7 @@ def make_config(
         "rollout": {
             "enabled": False,
             "num_evaluations": 20,
+            "reuse_vlm": False,
             "trials_per_task": 2,
             "num_envs": 4,
             "batch_size": 4,
@@ -78,7 +79,7 @@ def make_checkpoint(
     run_id="train-run",
     completed=False):
     state = {
-        "format_version": 17,
+        "format_version": 18,
         "run_id": run_id,
         "global_step": step,
         "config": config or make_config(),

@@ -175,19 +175,20 @@ def evaluate_checkpoints(
     tensorboard=_UNSET,
     persistent_workers: bool = True,
     use_shared_memory: bool = True,
-    reuse_vlm: bool = False,
+    reuse_vlm: bool | None = None,
     use_soft_reset: bool = True,
     sticky_task_routing: bool = True) -> dict:
     """Score checkpoints serially, persist local JSONL/JSON records and log metrics."""
     for name, value in (
         ("persistent_workers", persistent_workers),
         ("use_shared_memory", use_shared_memory),
-        ("reuse_vlm", reuse_vlm),
         ("use_soft_reset", use_soft_reset),
         ("sticky_task_routing", sticky_task_routing),
     ):
         if type(value) is not bool:
             raise ValueError(f"{name} must be a boolean")
+    if reuse_vlm is not None and type(reuse_vlm) is not bool:
+        raise ValueError("reuse_vlm must be a boolean")
     entries = _validate_checkpoints(checkpoint_paths=checkpoint_paths, seed=seed)
     if run_id is None:
         run_id = "eval-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -201,6 +202,9 @@ def evaluate_checkpoints(
     results_path = run_dir / "results.json"
     config = entries[0]["state"]["config"]
     protocol = entries[0]["protocol"]
+    effective_reuse_vlm = config["rollout"]["reuse_vlm"] if reuse_vlm is None else reuse_vlm
+    if type(effective_reuse_vlm) is not bool:
+        raise ValueError("rollout.reuse_vlm must be a boolean")
     created_at = datetime.now(timezone.utc).isoformat()
     for entry in entries:
         entry["sha256"] = _sha256_file(path=entry["path"])
@@ -275,10 +279,10 @@ def evaluate_checkpoints(
                 step = state["global_step"]
                 policy = (
                     load_policy(ckpt_path=checkpoint_path, device=device, vlm=shared_vlm)
-                    if reuse_vlm
+                    if effective_reuse_vlm
                     else load_policy(ckpt_path=checkpoint_path, device=device)
                 )
-                if reuse_vlm and shared_vlm is None:
+                if effective_reuse_vlm and shared_vlm is None:
                     shared_vlm = getattr(policy["model"], "vlm", None)
                 try:
                     started = perf_counter()

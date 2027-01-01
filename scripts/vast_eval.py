@@ -351,6 +351,7 @@ def main(*, argv: list[str] | None = None) -> int:
             device=torch.device("cuda"),
             run_id=run_name,
             log_metrics=bool(config.get("wandb", {}).get("enabled", False)),
+            reuse_vlm=config["rollout"]["reuse_vlm"],
         )
         selection = select_checkpoint(results=outcome["results"])
         _atomic_write_json(

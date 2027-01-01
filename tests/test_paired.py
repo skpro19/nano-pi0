@@ -45,6 +45,7 @@ def _state():
             "rollout": {
                 "enabled": True,
                 "num_evaluations": 20,
+                "reuse_vlm": False,
                 "trials_per_task": 10,
                 "max_env_steps": 300,
                 "execute_action_steps": 20,

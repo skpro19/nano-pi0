@@ -119,6 +119,7 @@ class CheckpointTests(unittest.TestCase):
             "rollout": {
                 "enabled": False,
                 "num_evaluations": 2,
+                "reuse_vlm": False,
                 "num_action_steps": 10,
             },
             "learning_rate": 0.001,
@@ -199,7 +200,7 @@ class CheckpointTests(unittest.TestCase):
             ],
         )
         state = torch.load(latest, weights_only=True)
-        self.assertEqual(state["format_version"], 17)
+        self.assertEqual(state["format_version"], 18)
         self.assertEqual(state["global_step"], 7)
         self.assertTrue(state["completed"])
         for removed in (
@@ -321,7 +322,7 @@ class CheckpointTests(unittest.TestCase):
         self.train(num_steps=1)
         path = self.latest()
         state = torch.load(path, weights_only=True)
-        self.assertEqual(state["format_version"], 17)
+        self.assertEqual(state["format_version"], 18)
         self.assertEqual(state["config"], self.config)
         for key in (
             "rng_state", "optimizer", "train_metric", "train_loss",
@@ -366,7 +367,7 @@ class CheckpointTests(unittest.TestCase):
         for key in ("model", "dataset"):
             config = self.config.copy()
             del config[key]
-            torch.save({"format_version": 17, "config": config}, path)
+            torch.save({"format_version": 18, "config": config}, path)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_policy(ckpt_path=path)
 

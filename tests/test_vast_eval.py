@@ -193,9 +193,10 @@ class VastEvalScriptTests(unittest.TestCase):
             fake_ckpt.write_bytes(b"ckpt")
             seen = {}
 
-            def fake_eval(*, checkpoint_paths, output_dir, device, run_id, log_metrics):
+            def fake_eval(*, checkpoint_paths, output_dir, device, run_id, log_metrics, reuse_vlm=None):
                 seen["run_id"] = run_id
                 seen["log_metrics"] = log_metrics
+                seen["reuse_vlm"] = reuse_vlm
                 return {
                     "run_id": run_id,
                     "run_dir": str(output_dir / run_id),

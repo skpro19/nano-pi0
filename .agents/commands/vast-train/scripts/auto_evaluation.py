@@ -79,11 +79,11 @@ def _validate_reports(*, source: Path, proof: dict, config: dict) -> None:
     if not _same_json(best, selection):
         raise ValueError('Best checkpoint does not match results ranking')
     tasks = dataset_paths(config['dataset'])
-    # num_evaluations budgets post-training evaluation and is not part of the rollout trial protocol.
+    # num_evaluations and reuse_vlm control execution, not the rollout trial protocol.
     protocol = {
         key: config['rollout'][key]
         for key in ROLLOUT_KEYS
-        if key not in ('enabled', 'num_evaluations')
+        if key not in ('enabled', 'num_evaluations', 'reuse_vlm')
     }
     if results['run_id'] != proof['run_name'] or not _same_json(results['protocol'], protocol):
         raise ValueError('Wrong evaluation run or protocol')

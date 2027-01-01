@@ -43,6 +43,7 @@ def make_settings(**overrides):
         "rollout": {
             "enabled": False,
             "num_evaluations": 2,
+            "reuse_vlm": False,
             "trials_per_task": 2,
             "num_envs": 4,
             "batch_size": 4,
@@ -127,6 +128,7 @@ class ConfigTests(unittest.TestCase):
             ("validation", "fraction"),
             ("rollout", "seed"),
             ("rollout", "num_evaluations"),
+            ("rollout", "reuse_vlm"),
             ("rollout", "trials_per_task"),
             ("rollout", "num_action_steps"),
             ("rollout", "num_envs"),
@@ -330,6 +332,7 @@ class ConfigTests(unittest.TestCase):
         for key, value in [
             ("enabled", 1), ("trials_per_task", 0),
             ("num_evaluations", 0), ("num_evaluations", True), ("num_evaluations", 1.5),
+            ("reuse_vlm", 1), ("reuse_vlm", "false"),
             ("trials_per_task", True), ("max_env_steps", -1), ("seed", "42"),
             ("num_action_steps", 0), ("num_action_steps", True),
             ("num_action_steps", 1.5),

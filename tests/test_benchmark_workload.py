@@ -21,6 +21,7 @@ def _config():
         "rollout": {
             "enabled": True,
             "num_evaluations": 2,
+            "reuse_vlm": False,
             "trials_per_task": 3,
             "seed": 7,
         },

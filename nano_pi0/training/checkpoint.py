@@ -9,8 +9,8 @@ import torch
 from nano_pi0.training.config import PROJECT_ROOT, validate_policy_config
 from nano_pi0.training.data import episode_split
 
-# Version 17 requires rollout.num_action_steps in the saved training config.
-FORMAT_VERSION = 17
+# Version 18 requires rollout.reuse_vlm in the saved training config.
+FORMAT_VERSION = 18
 # Inference reads these tensors and identities directly; check before model allocation.
 REQUIRED_PAYLOAD_KEYS = (
     "config",

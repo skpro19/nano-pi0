@@ -37,6 +37,7 @@ validation:
 rollout:
   enabled: false  # Training no longer runs rollouts; scoring is offline.
   num_evaluations: 20
+  reuse_vlm: false
   num_envs: 16
   batch_size: 16
   trials_per_task: 10  # Official LIBERO state indices 0–9.

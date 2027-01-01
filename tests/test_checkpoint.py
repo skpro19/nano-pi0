@@ -382,6 +382,44 @@ class CheckpointTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "model_identity"):
                 load_policy(ckpt_path=path, device=torch.device("cpu"))
 
+    def test_load_policy_reuses_matching_vlm_and_rejects_mismatch(self):
+        """load_policy forwards a compatible frozen VLM and rejects mismatched identity early."""
+        self.config["tensorboard"]["enabled"] = False
+        self.train(num_steps=1)
+        path = self.latest()
+        saved_identity = torch.load(path, weights_only=True)["model_identity"]
+
+        class StubVlm(torch.nn.Module):
+            def __init__(self, *, model_path, revision):
+                super().__init__()
+                self.model_path = model_path
+                self.revision = revision
+                self.d_vlm = 8
+
+        matching_vlm = StubVlm(
+            model_path=saved_identity["vlm_id"],
+            revision=saved_identity["vlm_revision"],
+        )
+        mismatched_vlm = StubVlm(
+            model_path=saved_identity["vlm_id"],
+            revision="0" * 40,
+        )
+
+        class ReusingTinyPolicy(TinyPolicy):
+            def __init__(self, *, vlm=None, **kwargs):
+                super().__init__(**kwargs)
+                if vlm is not None:
+                    self.vlm = vlm
+
+        with patch("nano_pi0.inference.NanoPi0", ReusingTinyPolicy):
+            policy = load_policy(ckpt_path=path, device=torch.device("cpu"), vlm=matching_vlm)
+        self.assertIs(policy["model"].vlm, matching_vlm)
+
+        with patch("nano_pi0.inference.NanoPi0") as policy_cls:
+            with self.assertRaisesRegex(ValueError, "reused VLM"):
+                load_policy(ckpt_path=path, device=torch.device("cpu"), vlm=mismatched_vlm)
+            policy_cls.assert_not_called()
+
     def test_missing_checkpoint_payload_is_rejected_before_model_allocation(self):
         """Inference checks required payload keys before instantiating the policy."""
         self.config["tensorboard"]["enabled"] = False

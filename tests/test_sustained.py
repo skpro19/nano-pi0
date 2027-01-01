@@ -141,7 +141,9 @@ class SustainedTest(unittest.TestCase):
             patch.object(sustained.rollout_parallel, "_workers", return_value=nullcontext(slots)) as workers,
         ):
             row = sustained._evaluate(step=200, path="fake", width=4)
-            workers.assert_called_once_with(4, settings)
+            workers.assert_called_once_with(
+                4, settings, use_shared_memory=True, use_soft_reset=True
+            )
             self.assertEqual(row["successes"], 40)
             self.assertTrue(all(trial["trial_s"] >= 0 for trial in row["trials"]))
             self.assertAlmostEqual(row["load_s"] + row["rollout_s"], row["evaluation_s"])

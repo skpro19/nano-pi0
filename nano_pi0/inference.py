@@ -28,13 +28,24 @@ def _validate_ckpt(*, ckpt: dict[str, Any], model: NanoPi0) -> None:
         raise ValueError("Incompatible checkpoint model_identity")
 
 
-def load_policy(*, ckpt_path: Path, device: torch.device = torch.device("cuda")) -> dict[str, Any]:
-    """Load the policy from the path."""
+def load_policy(
+    *,
+    ckpt_path: Path,
+    device: torch.device = torch.device("cuda"),
+    vlm=None) -> dict[str, Any]:
+    """Load the policy from the path, optionally reusing a loaded frozen VLM."""
     ckpt = read_checkpoint(ckpt_path)
+
+    # Reject mismatched frozen VLM identity before constructing the action expert.
+    if vlm is not None:
+        identity = ckpt.get("model_identity", {})
+        if identity.get("vlm_id") != vlm.model_path or identity.get("vlm_revision") != vlm.revision:
+            raise ValueError("Incompatible checkpoint model_identity for reused VLM")
 
     # Restore the trained architecture independently of the current training YAML.
     model = NanoPi0(
         vlm_revision=ckpt["model_identity"]["vlm_revision"],
+        vlm=vlm,
         **ckpt["config"]["model"],
     )
     _validate_ckpt(ckpt=ckpt, model=model)

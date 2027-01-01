@@ -1,9 +1,11 @@
 """Restore and run a single closed-loop LIBERO policy episode."""
 
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -51,15 +53,101 @@ def _libero_config(*, demo_file, libero_checkout):
                 os.environ["LIBERO_CONFIG_PATH"] = previous_config
 
 
-def _restore_benchmark_state(*, wrapper, state):
-    """Restore the official start and settle with an open gripper before policy step 1."""
-    wrapper.reset()
+def _canonical_fixture_seed(*, bddl_name: str) -> int:
+    """Derive a deterministic 32-bit seed for one task's canonical static fixture pose."""
+    return int.from_bytes(hashlib.sha256(bddl_name.encode("utf-8")).digest()[:4], "big")
+
+
+def _settle_benchmark_state(*, wrapper, state):
+    """Set the flattened benchmark state and settle with an open gripper before policy step 1."""
     if state.shape != wrapper.get_sim_state().shape:
         raise ValueError("Benchmark initial state does not match the simulator state")
     wrapper.set_init_state(state)
     for _ in range(10):
         observation, _, _, _ = wrapper.step([0, 0, 0, 0, 0, 0, -1])
     return observation
+
+
+def _restore_benchmark_state(*, wrapper, state):
+    """Restore the official start and settle with an open gripper before policy step 1."""
+    wrapper.reset()
+    return _settle_benchmark_state(wrapper=wrapper, state=state)
+
+
+class BenchmarkEnvPool:
+    """Cache at most one headless LIBERO environment per worker and soft-reset between trials."""
+
+    def __init__(self, *, libero_checkout: Path = DEFAULT_LIBERO_CHECKOUT):
+        self._libero_checkout = Path(libero_checkout).resolve()
+        self._resident = None
+        self._tasks = {}
+
+    def open(self, *, demo_file: Path, state_index: int):
+        """Return (env, instruction, observation) using a cached soft-reset env when possible."""
+        if type(state_index) is not int or not 0 <= state_index < BENCHMARK_STATES:
+            raise ValueError(f"Expected a benchmark state index from 0 to {BENCHMARK_STATES - 1}")
+        demo_key = str(Path(demo_file).resolve())
+        with _libero_config(demo_file=demo_file, libero_checkout=self._libero_checkout) as root:
+            from libero.libero.benchmark import task_maps
+            from libero.libero.envs import OffScreenRenderEnv
+
+            if demo_key not in self._tasks:
+                bddl, states = benchmark_task(demo_file=Path(demo_file), libero_root=root)
+                instruction = task_maps[bddl.parent.name][bddl.stem].language
+                self._tasks[demo_key] = (str(bddl), bddl.name, states, instruction)
+            bddl_str, bddl_name, states, instruction = self._tasks[demo_key]
+
+            if self._resident is not None and self._resident["bddl"] != bddl_str:
+                # Bound worker VRAM at one live simulator across task switches.
+                self.close()
+
+            if self._resident is None:
+                # Seed model build from bddl_name so every worker shares the same canonical fixtures.
+                python_rng = random.getstate()
+                numpy_rng = np.random.get_state()
+                canonical_seed = _canonical_fixture_seed(bddl_name=bddl_name)
+                try:
+                    random.seed(canonical_seed)
+                    np.random.seed(canonical_seed)
+                    wrapper = OffScreenRenderEnv(bddl_file_name=bddl_str)
+                    wrapper.reset()
+                finally:
+                    random.setstate(python_rng)
+                    np.random.set_state(numpy_rng)
+                body_pos = wrapper.env.sim.model.body_pos.copy()
+                body_quat = wrapper.env.sim.model.body_quat.copy()
+                self._resident = {
+                    "bddl": bddl_str,
+                    "wrapper": wrapper,
+                    "body_pos": body_pos,
+                    "body_quat": body_quat,
+                }
+            else:
+                wrapper = self._resident["wrapper"]
+                prev_hard_reset = wrapper.env.hard_reset
+                wrapper.env.hard_reset = False
+                try:
+                    wrapper.reset()
+                finally:
+                    wrapper.env.hard_reset = prev_hard_reset
+                # Clear stateful gripper command and restore canonical fixture poses.
+                for robot in wrapper.env.robots:
+                    robot.gripper.current_action = np.zeros(robot.gripper.dof)
+                wrapper.env.sim.model.body_pos[:] = self._resident["body_pos"]
+                wrapper.env.sim.model.body_quat[:] = self._resident["body_quat"]
+
+            wrapper.env.sim.data.qacc_warmstart[:] = 0.0
+            wrapper.env.sim.forward()
+            observation = _settle_benchmark_state(wrapper=wrapper, state=states[state_index])
+            return wrapper.env, instruction, observation
+
+    def close(self):
+        """Close the resident simulator owned by this worker."""
+        if self._resident is None:
+            return
+        wrapper = self._resident["wrapper"]
+        self._resident = None
+        wrapper.close()
 
 
 @contextmanager

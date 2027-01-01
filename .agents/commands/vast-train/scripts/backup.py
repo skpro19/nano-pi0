@@ -32,6 +32,11 @@ SNAPSHOT_PARALLEL_THRESHOLD = 8
 SNAPSHOT_MAX_WORKERS = 4
 
 
+def _is_rollout_eval() -> bool:
+    """Detect rollout-only Vast evaluation runs launched via /vast-eval."""
+    return os.environ.get("BENCHMARK_MODE") == "rollout_eval"
+
+
 def _evaluation_config(config_path: Path):
     """Detect evaluation-only configs without importing the torch-based framework."""
     raw = yaml.safe_load(Path(config_path).read_text())
@@ -111,6 +116,17 @@ def _has_files(path: Path) -> bool:
 
 def discover(*, config_path: Path) -> str:
     """Wait for the artifact that marks exactly one ready run for its config mode."""
+    if _is_rollout_eval():
+        root = REPO / "outputs/vast-eval"
+        ready = sorted(
+            path.name for path in root.iterdir()
+            if path.is_dir() and (path / "protocol.json").is_file()
+        ) if root.is_dir() else []
+        if len(ready) > 1:
+            raise RuntimeError(f"Expected one ready vast-eval directory, found {len(ready)}")
+        if not ready:
+            raise RuntimeError("Rollout evaluation run is not ready: waiting for protocol artifact")
+        return ready[0]
     config = _dataloader_config(config_path)
     if config is not None:
         root = REPO / config["output_dir"]
@@ -188,6 +204,53 @@ def _rollout_evaluation_enabled(config: dict) -> bool:
 def _evaluation_artifacts_source(*, run_name: str) -> Path:
     """Resolve the fixed auto-evaluation output directory for one training run."""
     return REPO / "outputs/evaluation" / run_name
+
+
+def _sync_rollout_eval(*, config_path: Path, run_name: str, final_proof: Path | None) -> None:
+    """Sync rollout-only evaluation results (excluding re-downloaded checkpoints) and write proof."""
+    source = REPO / "outputs/vast-eval" / run_name
+    if not source.is_dir():
+        raise RuntimeError(f"Missing vast-eval run directory: {source}")
+    required = ("protocol.json", "results.json", "SHA256SUMS")
+    bucket = _bucket()
+    destination = f"s3://{bucket}/{RUNS_BASE}/{run_name}/vast-eval/"
+    proof = None
+    if final_proof is not None:
+        missing = [name for name in required if not (source / name).is_file()]
+        if missing:
+            raise FileNotFoundError(f"Rollout evaluation final artifacts missing: {', '.join(missing)}")
+        protocol = json.loads((source / "protocol.json").read_text(encoding="utf-8"))
+        if protocol.get("run_name") != run_name:
+            raise RuntimeError("Rollout evaluation protocol run_name does not match run")
+        if protocol.get("config_sha256") != digest(config_path):
+            raise RuntimeError("Rollout evaluation protocol config digest does not match snapshot")
+        proof = {
+            "mode": "rollout_eval",
+            "run_name": run_name,
+            "source_run_id": protocol.get("source_run_id"),
+            "config_sha256": digest(config_path),
+            "protocol_sha256": digest(source / "protocol.json"),
+            "results_sha256": digest(source / "results.json"),
+            "checksums_sha256": digest(source / "SHA256SUMS"),
+        }
+        for name in required:
+            _aws("s3", "cp", str(source / name), destination + name, "--only-show-errors")
+    _aws(
+        "s3", "sync", str(source), destination,
+        "--exclude", "*.tmp",
+        "--exclude", "downloaded_checkpoints/*",
+        "--only-show-errors",
+    )
+    _aws("s3", "cp", str(config_path),
+         f"s3://{bucket}/{RUNS_BASE}/{run_name}/vast-eval-config.yaml", "--only-show-errors")
+    control_dir = config_path.parent
+    for name in ("training-log-tail.txt", "failure-resources.txt"):
+        log_source = control_dir / "logs" / name
+        if log_source.is_file():
+            _aws("s3", "cp", str(log_source),
+                 f"s3://{bucket}/{RUNS_BASE}/{run_name}/{name}", "--only-show-errors")
+    if final_proof is not None:
+        atomic_write(path=final_proof, text=json.dumps(proof) + "\n")
 
 
 def _sync_dataloader(*, config_path: Path, run_name: str,
@@ -306,6 +369,9 @@ def _wandb_transaction(run_name: str) -> Path:
 
 def sync(*, config_path: Path, run_name: str, final_proof: Path | None = None) -> None:
     """Publish a proof only after all completed-run uploads succeed."""
+    if _is_rollout_eval():
+        _sync_rollout_eval(config_path=config_path, run_name=run_name, final_proof=final_proof)
+        return
     if _dataloader_config(config_path) is not None:
         _sync_dataloader(config_path=config_path, run_name=run_name,
                          final_proof=final_proof)
@@ -747,6 +813,83 @@ def _verify_dataloader(*, run_name: str, expected_step: int, proof: dict,
     return result
 
 
+def _verify_rollout_eval(*, run_name: str, expected_step: int, proof: dict, config_path: Path | None) -> dict:
+    """Verify uploaded /vast-eval protocol, results, and SHA256SUMS before releasing the instance."""
+    bucket = _bucket()
+    result = {
+        "checkpoints": "failed",
+        "tensorboard": "not_applicable: rollout-eval",
+        "evaluation": "failed",
+    }
+    if not isinstance(proof, dict) or proof.get("mode") != "rollout_eval":
+        result["checkpoints"] = "failed: rollout_eval proof mode required"
+        return result
+    if proof.get("run_name") != run_name:
+        result["checkpoints"] = "failed: wrong run in final proof"
+        return result
+    if expected_step != 0:
+        result["checkpoints"] = "failed: expected rollout-eval step target 0"
+        return result
+    if config_path is None or not config_path.is_file():
+        result["checkpoints"] = "failed: trusted local config unavailable"
+        return result
+    if digest(config_path) != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: final proof does not match local config"
+        return result
+    expected_source = os.environ.get("EVAL_RUN_ID")
+    if expected_source and proof.get("source_run_id") != expected_source:
+        result["checkpoints"] = "failed: source run mismatch in final proof"
+        return result
+    objects = {
+        "config": (f"{RUNS_BASE}/{run_name}/vast-eval-config.yaml", "config_sha256"),
+        "protocol": (f"{RUNS_BASE}/{run_name}/vast-eval/protocol.json", "protocol_sha256"),
+        "results": (f"{RUNS_BASE}/{run_name}/vast-eval/results.json", "results_sha256"),
+        "checksums": (f"{RUNS_BASE}/{run_name}/vast-eval/SHA256SUMS", "checksums_sha256"),
+    }
+    payloads = {}
+    digests = {}
+    for key, (name, digest_key) in objects.items():
+        try:
+            data = _s3_bytes(f"s3://{bucket}/{name}")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            result["checkpoints"] = f"failed: {error}"
+            return result
+        checksum = hashlib.sha256(data).hexdigest()
+        if checksum != proof.get(digest_key):
+            result["checkpoints"] = f"failed: SHA-256 mismatch for {name}"
+            return result
+        payloads[key] = data
+        digests[key] = checksum
+    try:
+        protocol = json.loads(payloads["protocol"])
+        results_doc = json.loads(payloads["results"])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result["checkpoints"] = "failed: malformed rollout-eval JSON artifact"
+        return result
+    if not isinstance(protocol, dict) or not isinstance(results_doc, dict):
+        result["checkpoints"] = "failed: rollout-eval artifact is not a JSON object"
+        return result
+    if protocol.get("run_name") != run_name or protocol.get("config_sha256") != proof.get("config_sha256"):
+        result["checkpoints"] = "failed: rollout-eval protocol provenance mismatch"
+        return result
+    checksum_entries = {}
+    for line in payloads["checksums"].decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        checksum, separator, name = line.partition("  ")
+        if not separator or len(checksum) != 64:
+            result["checkpoints"] = "failed: malformed rollout-eval SHA256SUMS"
+            return result
+        checksum_entries[name] = checksum
+    for name, key in (("protocol.json", "protocol"), ("results.json", "results")):
+        if checksum_entries.get(name) != digests[key]:
+            result["checkpoints"] = f"failed: rollout-eval checksum index mismatch for {name}"
+            return result
+    result["checkpoints"] = f"verified rollout-eval config and results for {proof.get('source_run_id')}"
+    result["evaluation"] = "verified protocol, results and SHA256SUMS"
+    return result
+
+
 def _verify_evaluation(*, run_name: str, expected_step: int, proof: dict,
                        config: dict) -> dict:
     """Require complete, consistent evaluation reports before authorizing cleanup."""
@@ -1165,6 +1308,26 @@ def verify(*, run_name: str, expected_step: int, proof: dict) -> dict:
             expected_step=expected_step,
             proof=proof,
             config=local_dataloader,
+            config_path=local_config_path,
+        )
+    proof_rollout_eval = isinstance(proof, dict) and proof.get("mode") == "rollout_eval"
+    if _is_rollout_eval() or proof_rollout_eval:
+        if not _is_rollout_eval():
+            return {
+                "checkpoints": "failed: rollout_eval proof rejected for non-rollout-eval run",
+                "tensorboard": "not_applicable: rollout-eval",
+                "evaluation": "failed",
+            }
+        if not proof_rollout_eval:
+            return {
+                "checkpoints": "failed: rollout_eval proof mode required",
+                "tensorboard": "not_applicable: rollout-eval",
+                "evaluation": "failed",
+            }
+        return _verify_rollout_eval(
+            run_name=run_name,
+            expected_step=expected_step,
+            proof=proof,
             config_path=local_config_path,
         )
     proof_evaluation = isinstance(proof, dict) and proof.get("mode") == "evaluation"

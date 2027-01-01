@@ -63,8 +63,13 @@ def _evaluate(*, step, path, width):
     workers = rollout_parallel._workers
 
     @contextmanager
-    def timed_workers(count, settings):
-        with workers(count, settings) as connections:
+    def timed_workers(count, settings, *, use_shared_memory=True, use_soft_reset=True):
+        with workers(
+            count,
+            settings,
+            use_shared_memory=use_shared_memory,
+            use_soft_reset=use_soft_reset,
+        ) as connections:
             yield [_TimedSlot(connection, timings) for connection in connections]
 
     with patch.object(rollout_parallel, "_workers", timed_workers):

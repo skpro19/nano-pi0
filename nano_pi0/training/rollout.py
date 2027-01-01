@@ -83,7 +83,17 @@ def _strip_job_fields(*, trials):
     ]
 
 
-def evaluate_rollouts(*, model, normalizer, device, task_files, settings):
+def evaluate_rollouts(
+    *,
+    model,
+    normalizer,
+    device,
+    task_files,
+    settings,
+    pool=None,
+    use_shared_memory: bool = True,
+    use_soft_reset: bool = True,
+    sticky_task_routing: bool = True):
     """Run the configured trials in parallel simulator workers with batched inference."""
     jobs = _rollout_jobs(task_files=task_files, settings=settings)
     with _evaluation_mode(model):
@@ -93,6 +103,10 @@ def evaluate_rollouts(*, model, normalizer, device, task_files, settings):
             settings=settings,
             width=settings["num_envs"],
             batch_size=settings["batch_size"],
+            pool=pool,
+            use_shared_memory=use_shared_memory,
+            use_soft_reset=use_soft_reset,
+            sticky_task_routing=sticky_task_routing,
         )
     return _strip_job_fields(trials=trials)
 

@@ -46,6 +46,10 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-commit", help="optional caller-pinned full Git SHA")
     parser.add_argument("--resume", metavar="RUN_ID",
                         help="resume training from s3://.../checkpoints/<RUN_ID>/latest.pt")
+    parser.add_argument("--eval-run", metavar="RUN_ID",
+                        help="evaluate rollouts only from s3://.../checkpoints/<RUN_ID>/")
+    parser.add_argument("--profile-rollouts", action="store_true",
+                        help="with --eval-run, run the P0/P1/P2 rollout profiling matrix")
     parser.add_argument("--plan", action="store_true",
                         help="validate and snapshot the config without Vast/AWS operations")
     args = parser.parse_args(argv)
@@ -61,6 +65,15 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
             validate_resume_id(args.resume)
         except Blocked as error:
             parser.error(str(error))
+    if args.eval_run is not None:
+        try:
+            validate_resume_id(args.eval_run)
+        except Blocked as error:
+            parser.error(str(error))
+    if args.resume is not None and args.eval_run is not None:
+        parser.error("--resume and --eval-run cannot be combined")
+    if args.profile_rollouts and args.eval_run is None:
+        parser.error("--profile-rollouts requires --eval-run")
     return args
 
 
@@ -206,9 +219,35 @@ def check_benchmark_pin(sha256: str) -> None:
         )
 
 
-def create_iteration(*, directory: Path, source: Path, journal: Journal,
-                     expected_commit: str | None, branch: str,
-                     resume: str | None = None) -> tuple[dict, dict, dict]:
+def verify_eval_source_run(*, journal: Journal, run_id: str) -> None:
+    """Block before provisioning if the requested S3 checkpoint run has no step snapshots."""
+    from workflow_common import PROFILE, REGION
+    prefix = f"s3://{BUCKET}/{CHECKPOINT_BASE}/{run_id}/"
+    result = journal.run(
+        args=["aws", "s3", "ls", prefix, "--profile", PROFILE, "--region", REGION],
+        timeout=60,
+        description=f"Verify S3 source checkpoints for {run_id}",
+        console_output=False,
+    )
+    has_snapshot = any(
+        re.fullmatch(r"step_\d{8}\.pt", line.split()[-1])
+        for line in result.stdout.splitlines()
+        if line.split()
+    )
+    if not has_snapshot:
+        raise Blocked(f"No step_XXXXXXXX.pt checkpoints found at {prefix}")
+
+
+def create_iteration(
+    *,
+    directory: Path,
+    source: Path,
+    journal: Journal,
+    expected_commit: str | None,
+    branch: str,
+    resume: str | None = None,
+    eval_run: str | None = None,
+    profile_rollouts: bool = False) -> tuple[dict, dict, dict]:
     commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
     snapshot = directory / "inputs" / f"000-{source.name}"
     atomic_write_bytes(path=snapshot, content=source.read_bytes())
@@ -220,6 +259,18 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
     elif snapshot.read_bytes() == candidate.CONFIG.read_bytes():
         check_benchmark_pin(candidate.SHA256)
         candidate.check_policy(candidate.LOCAL_POLICY)
+    mode = (
+        "dataloader" if dataloader.is_dataloader_config(path=snapshot)
+        else "evaluation" if evaluation.is_evaluation_config(path=snapshot)
+        else "training"
+    )
+    if eval_run is not None:
+        if mode != "training" or any(
+            snapshot.read_bytes() == path.read_bytes()
+            for path in (candidate.CONFIG, REPO / "configs/benchmark-rollouts.yaml")
+        ):
+            raise Blocked("--eval-run requires a standard training config")
+        mode = "rollout_eval"
     manifest = {
         "version": 1,
         "id": directory.name,
@@ -230,12 +281,11 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
         "config": str(snapshot.relative_to(directory)),
         "config_sha256": digest(snapshot),
         "run_timestamp_suffix": "i" + directory.name.rsplit("-", 1)[1],
-        "mode": (
-            "dataloader" if dataloader.is_dataloader_config(path=snapshot)
-            else "evaluation" if evaluation.is_evaluation_config(path=snapshot)
-            else "training"
-        ),
+        "mode": mode,
     }
+    if eval_run is not None:
+        manifest["eval_run_id"] = eval_run
+        manifest["profile_rollouts"] = bool(profile_rollouts)
     if resume is not None:
         if manifest["mode"] != "training" or any(
             snapshot.read_bytes() == path.read_bytes()
@@ -249,6 +299,9 @@ def create_iteration(*, directory: Path, source: Path, journal: Journal,
         }
     write_json(path=directory / "manifest.json", value=manifest)
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
+    if eval_run is not None:
+        state["eval_run_id"] = eval_run
+        state["profile_rollouts"] = bool(profile_rollouts)
     journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
                   config_steps=config.get("num_steps", 0))
     return manifest, state, config
@@ -275,6 +328,11 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
             f"(global_step={resume.get('global_step', 'unknown')}, "
             f"sha256={resume.get('sha256', 'pending')})"
         )
+    if manifest.get("eval_run_id"):
+        rows.append(
+            f"Eval source run: {manifest['eval_run_id']} "
+            f"(profile={'yes' if manifest.get('profile_rollouts') else 'no'})"
+        )
     if state.get("run"):
         run = state["run"]
         rows.append(f"Offer price: ${run.get('offer', {}).get('dph_total', 'unknown')}/h; "
@@ -286,6 +344,8 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
         rows.append(f"Run: {run_name}")
         if manifest.get("mode") == "dataloader":
             rows.append(f"S3 dataloader: s3://{BUCKET}/{RUNS_BASE}/{run_name}/dataloader/")
+        elif manifest.get("mode") == "rollout_eval":
+            rows.append(f"S3 vast-eval: s3://{BUCKET}/{RUNS_BASE}/{run_name}/vast-eval/")
         else:
             rows.append(f"S3 checkpoints: s3://{BUCKET}/{CHECKPOINT_BASE}/{run_name}/")
             rows.append(f"S3 runs: s3://{BUCKET}/{RUNS_BASE}/{run_name}/")
@@ -330,9 +390,16 @@ def main(*, argv: list[str] | None = None) -> int:
             try:
                 journal.progress(text=f"Iteration: {directory.name}\nLogs: {directory}")
                 journal.set_stage(text="Git preflight and immutable config snapshot")
-                manifest, state, config = create_iteration(directory=directory, source=source, journal=journal,
-                                                           expected_commit=args.expected_commit, branch=branch,
-                                                           resume=args.resume)
+                manifest, state, config = create_iteration(
+                    directory=directory,
+                    source=source,
+                    journal=journal,
+                    expected_commit=args.expected_commit,
+                    branch=branch,
+                    resume=args.resume,
+                    eval_run=args.eval_run,
+                    profile_rollouts=args.profile_rollouts,
+                )
                 save_state(directory=directory, manifest=manifest, state=state, journal=journal)
                 journal.event(kind="driver_started", pid=os.getpid(), plan=args.plan)
                 if args.plan:
@@ -345,6 +412,8 @@ def main(*, argv: list[str] | None = None) -> int:
                 locks.enter_context(lock(ROOT.parent / "provision.lock"))
                 journal.set_stage(text="Local preflight and S3 bucket")
                 local_preflight(journal, config=config)
+                if args.eval_run is not None:
+                    verify_eval_source_run(journal=journal, run_id=args.eval_run)
                 if args.resume is not None:
                     journal.set_stage(text="Downloading and validating resume checkpoint")
                     resume = prepare_resume(

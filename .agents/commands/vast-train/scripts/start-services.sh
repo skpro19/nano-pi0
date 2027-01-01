@@ -39,6 +39,9 @@ dataloader_suite=no
 if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-evaluation.yaml; then
   evaluation_only=yes
 fi
+if [ -n "${EVAL_RUN_ID:-}" ]; then
+  evaluation_only=yes
+fi
 if cmp -s "$CONTROL/train-config.yaml" configs/benchmark-dataloader.yaml; then
   dataloader_suite=yes
 fi
@@ -73,7 +76,9 @@ if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
     # Bind later stop requests to the original pane and its direct runner process.
     pane=$(tmux new-session -d -s train -P -F '#{session_name} #{session_id} #{pane_id} #{pane_pid}' \
       -e TRAIN_CONFIG="$CONTROL/train-config.yaml" -e MUJOCO_GL=egl \
-      -e WANDB_ENABLED="$WANDB_ENABLED" -e RESUME_ENABLED="$RESUME_ENABLED" -- bash "$HELPERS/runner.sh")
+      -e WANDB_ENABLED="$WANDB_ENABLED" -e RESUME_ENABLED="$RESUME_ENABLED" \
+      -e EVAL_RUN_ID="${EVAL_RUN_ID:-}" -e PROFILE_ROLLOUTS="${PROFILE_ROLLOUTS:-no}" \
+      -- bash "$HELPERS/runner.sh")
     write_marker "$CONTROL/state/train-pane" "$pane"
     # tmux can return success even if the runner exits before installing its traps.
     for _ in $(seq 1 5); do
@@ -89,6 +94,7 @@ fi
 if [ ! -e "$CONTROL/state/backup-final-succeeded" ] && ! tmux has-session -t =ckpt-bkp 2>/dev/null; then
   test ! -e "$CONTROL/state/backup-running" || { echo 'Backup exited; refusing silent restart' >&2; exit 2; }
   tmux new-session -d -s ckpt-bkp -e CONFIG_PATH="$CONTROL/train-config.yaml" \
+    -e BENCHMARK_MODE="${BENCHMARK_MODE:-}" -e EVAL_RUN_ID="${EVAL_RUN_ID:-}" \
     "bash $HELPERS/ckpt-bkp-wrapper.sh"
 fi
 launch_complete=yes

@@ -306,6 +306,8 @@ write_report() {
     echo "run_name: ${RUN_NAME:-unknown}"
     if [ "$BENCHMARK_MODE" = dataloader ]; then
       echo "s3_uri: $S3_RUNS_PREFIX/${RUN_NAME:-unknown}/dataloader/"
+    elif [ "$BENCHMARK_MODE" = rollout_eval ]; then
+      echo "s3_uri: $S3_RUNS_PREFIX/${RUN_NAME:-unknown}/vast-eval/"
     else
       echo "s3_uri: $S3_CKPT_PREFIX/${RUN_NAME:-unknown}/"
     fi

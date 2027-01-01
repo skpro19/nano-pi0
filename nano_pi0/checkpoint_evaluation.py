@@ -14,6 +14,7 @@ import torch
 
 from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
 from nano_pi0.inference import load_policy
+from nano_pi0.rollout_parallel import RolloutPool
 from nano_pi0.training.checkpoint import read_checkpoint
 from nano_pi0.training.config import PROJECT_ROOT
 from nano_pi0.training.logging import tensorboard_writer
@@ -171,8 +172,22 @@ def evaluate_checkpoints(
     seed: int | None = None,
     log_metrics: bool = True,
     tracking=_UNSET,
-    tensorboard=_UNSET) -> dict:
+    tensorboard=_UNSET,
+    persistent_workers: bool = True,
+    use_shared_memory: bool = True,
+    reuse_vlm: bool = False,
+    use_soft_reset: bool = True,
+    sticky_task_routing: bool = True) -> dict:
     """Score checkpoints serially, persist local JSONL/JSON records and log metrics."""
+    for name, value in (
+        ("persistent_workers", persistent_workers),
+        ("use_shared_memory", use_shared_memory),
+        ("reuse_vlm", reuse_vlm),
+        ("use_soft_reset", use_soft_reset),
+        ("sticky_task_routing", sticky_task_routing),
+    ):
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
     entries = _validate_checkpoints(checkpoint_paths=checkpoint_paths, seed=seed)
     if run_id is None:
         run_id = "eval-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -241,77 +256,104 @@ def evaluate_checkpoints(
                 resume_state=None,
             ))
         writer = active_tracking if active_tracking is not None else active_tensorboard
-        for index, entry in enumerate(entries):
-            checkpoint_path = entry["path"]
-            state = entry["state"]
-            digest = entry["sha256"]
-            step = state["global_step"]
-            policy = load_policy(ckpt_path=checkpoint_path, device=device)
-            try:
-                started = perf_counter()
-                trials = evaluate_rollouts(
-                    model=policy["model"],
-                    normalizer=policy["normalizer"],
-                    device=device,
-                    task_files=policy["task_files"],
-                    settings=protocol,
+        pool = None
+        if persistent_workers:
+            total_trials = len(config["dataset"]["tasks"]) * protocol["trials_per_task"]
+            worker_width = min(protocol["num_envs"], max(1, total_trials))
+            pool = stack.enter_context(RolloutPool(
+                width=worker_width,
+                settings=protocol,
+                use_shared_memory=use_shared_memory,
+                use_soft_reset=use_soft_reset,
+            ))
+        shared_vlm = None
+        try:
+            for index, entry in enumerate(entries):
+                checkpoint_path = entry["path"]
+                state = entry["state"]
+                digest = entry["sha256"]
+                step = state["global_step"]
+                policy = (
+                    load_policy(ckpt_path=checkpoint_path, device=device, vlm=shared_vlm)
+                    if reuse_vlm
+                    else load_policy(ckpt_path=checkpoint_path, device=device)
                 )
-                duration = perf_counter() - started
-            finally:
-                del policy
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-            summary = summarize_rollouts(trials=trials)
-            trial_records = [
-                {
-                    **trial,
-                    "evaluation_run_id": run_id,
-                    "checkpoint_name": checkpoint_path.name,
-                    "checkpoint_step": step,
-                    "checkpoint_sha256": digest,
+                if reuse_vlm and shared_vlm is None:
+                    shared_vlm = getattr(policy["model"], "vlm", None)
+                try:
+                    started = perf_counter()
+                    trials = evaluate_rollouts(
+                        model=policy["model"],
+                        normalizer=policy["normalizer"],
+                        device=device,
+                        task_files=policy["task_files"],
+                        settings=protocol,
+                        pool=pool,
+                        use_shared_memory=use_shared_memory,
+                        use_soft_reset=use_soft_reset,
+                        sticky_task_routing=sticky_task_routing,
+                    )
+                    duration = perf_counter() - started
+                finally:
+                    del policy
+                    if device.type == "cuda" and shared_vlm is None:
+                        torch.cuda.empty_cache()
+                summary = summarize_rollouts(trials=trials)
+                trial_records = [
+                    {
+                        **trial,
+                        "evaluation_run_id": run_id,
+                        "checkpoint_name": checkpoint_path.name,
+                        "checkpoint_step": step,
+                        "checkpoint_sha256": digest,
+                        "checkpoint_run_id": state.get("run_id"),
+                    }
+                    for trial in trials
+                ]
+                filename = f"checkpoint-{index:03d}-step-{step:08d}-{digest[:12]}.json"
+                checkpoint_record = {
+                    "checkpoint": str(checkpoint_path),
+                    "filename": checkpoint_path.name,
                     "checkpoint_run_id": state.get("run_id"),
+                    "step": step,
+                    "sha256": digest,
+                    "protocol": protocol,
+                    "duration_sec": duration,
+                    "summary": summary,
+                    "trials_file": f"checkpoints/{filename}",
                 }
-                for trial in trials
-            ]
-            filename = f"checkpoint-{index:03d}-step-{step:08d}-{digest[:12]}.json"
-            checkpoint_record = {
-                "checkpoint": str(checkpoint_path),
-                "filename": checkpoint_path.name,
-                "checkpoint_run_id": state.get("run_id"),
-                "step": step,
-                "sha256": digest,
-                "protocol": protocol,
-                "duration_sec": duration,
-                "summary": summary,
-                "trials_file": f"checkpoints/{filename}",
-            }
-            _atomic_write_json(
-                path=run_dir / "checkpoints" / filename,
-                value={**checkpoint_record, "trials": trial_records},
-            )
-            _append_json_lines(path=trials_path, records=trial_records)
-            results["checkpoints"].append(checkpoint_record)
-            _atomic_write_json(path=results_path, value=results)
-            if existing_writers:
-                if log_metrics:
-                    _log_training_evaluation(
-                        tracking=active_tracking,
-                        tensorboard=active_tensorboard,
+                _atomic_write_json(
+                    path=run_dir / "checkpoints" / filename,
+                    value={**checkpoint_record, "trials": trial_records},
+                )
+                _append_json_lines(path=trials_path, records=trial_records)
+                results["checkpoints"].append(checkpoint_record)
+                _atomic_write_json(path=results_path, value=results)
+                if existing_writers:
+                    if log_metrics:
+                        _log_training_evaluation(
+                            tracking=active_tracking,
+                            tensorboard=active_tensorboard,
+                            summary=summary,
+                            step=step,
+                            duration=duration,
+                        )
+                else:
+                    _log_metrics(
+                        writer=writer,
                         summary=summary,
                         step=step,
                         duration=duration,
                     )
-            else:
-                _log_metrics(
-                    writer=writer,
-                    summary=summary,
-                    step=step,
-                    duration=duration,
-                )
-                if active_tracking is not None:
-                    active_tracking.commit()
-                if active_tensorboard is not None:
-                    active_tensorboard.flush()
+                    if active_tracking is not None:
+                        active_tracking.commit()
+                    if active_tensorboard is not None:
+                        active_tensorboard.flush()
+        finally:
+            if shared_vlm is not None:
+                del shared_vlm
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
     return {"run_id": run_id, "run_dir": str(run_dir), "results": results}
 
 

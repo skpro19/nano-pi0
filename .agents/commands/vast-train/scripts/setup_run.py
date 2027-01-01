@@ -323,6 +323,8 @@ def setup(
     run_dir = Path(run["run_dir"])
     evaluation_only = evaluation.is_evaluation_config(path=config_path)
     dataloader_suite = dataloader.is_dataloader_config(path=config_path)
+    eval_run_id = state.get("eval_run_id")
+    rollout_eval = eval_run_id is not None
     if evaluation_only:
         config = evaluation.load_evaluation_config(path=config_path)
     elif dataloader_suite:
@@ -361,10 +363,12 @@ def setup(
             journal=journal, run=run, resume=resume, directory=journal.directory,
             log_path=log_path)
         state["resume"] = {**resume, "remote_path": REMOTE_RESUME_CHECKPOINT}
-    # Dataloader suites always use their per-case dashboard; evaluation has none.
+    # Dataloader suites always use their per-case dashboard; evaluation modes have none.
     state["tensorboard_enabled"] = dataloader_suite or (
-        not evaluation_only and config["tensorboard"]["enabled"])
-    state["wandb_enabled"] = not (evaluation_only or dataloader_suite) and config["wandb"]["enabled"]
+        not evaluation_only and not rollout_eval and config["tensorboard"]["enabled"])
+    state["wandb_enabled"] = (
+        not (evaluation_only or dataloader_suite or rollout_eval) and config["wandb"]["enabled"]
+    )
     transfer_secrets(journal=journal, run=run, wandb_enabled=state["wandb_enabled"])
     # Send only the pinned policy, never the production run's mutable latest file.
     from nano_pi0.benchmarking import candidate
@@ -378,7 +382,7 @@ def setup(
                     description='Verify evaluation policy SHA-256')
     prepare_dataset(journal=journal, run=run, directory=journal.directory, config=config)
     verify_vlm(journal=journal, run=run, revision=config["vlm"]["revision"])
-    if not evaluation_only and not dataloader_suite:
+    if not evaluation_only and not dataloader_suite and not rollout_eval:
         prepare_features(journal=journal, run=run, config=config, log_path=log_path)
     state["lease"] = allocate_lease(journal=journal, run=run)
     save()
@@ -390,18 +394,21 @@ def setup(
         "ACTUAL_DPH_TOTAL": run["actual_price"], "CONFIG_SLUG": config_path.stem, "RUN_NAME": "",
         "ITERATION_DIR": str(journal.directory),
         "RESOLVED_CONFIG": str(config_path), "DATASET_PATH": DATASET_PATH,
-        "EVALUATION_ONLY": "yes" if evaluation_only else "no",
+        "EVALUATION_ONLY": "yes" if (evaluation_only or rollout_eval) else "no",
         "BENCHMARK_MODE": (
-            "dataloader" if dataloader_suite else "evaluation" if evaluation_only else "training"
+            "rollout_eval" if rollout_eval
+            else "dataloader" if dataloader_suite
+            else "evaluation" if evaluation_only
+            else "training"
         ),
         "CHECKPOINT_EVERY": (
             config["workload_config"]["checkpoint"]["save_every_n_steps"]
             if dataloader_suite
-            else config["checkpoint"]["save_every_n_steps"] if not evaluation_only else 0
+            else config["checkpoint"]["save_every_n_steps"] if not (evaluation_only or rollout_eval) else 0
         ),
         "STEPS": (
             config["steps_per_case"] if dataloader_suite
-            else config["num_steps"] if not evaluation_only else 0
+            else config["num_steps"] if not (evaluation_only or rollout_eval) else 0
         ),
         "S3_BUCKET": BUCKET,
         "S3_CHECKPOINT_BASE": CHECKPOINT_BASE, "S3_RUNS_BASE": RUNS_BASE,
@@ -411,6 +418,9 @@ def setup(
         "REMOTE_STATE": "/workspace/nano-pi0/.vast-train/state",
         "TRAIN_SESSION": "train", **state["lease"],
     }
+    if rollout_eval:
+        values["EVAL_RUN_ID"] = eval_run_id
+        values["PROFILE_ROLLOUTS"] = "yes" if state.get("profile_rollouts") else "no"
     if resume is not None:
         global_step = resume.get("global_step")
         values.update({
@@ -516,9 +526,15 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
         wandb_enabled = "yes" if state["wandb_enabled"] else "no"
         tb_enabled = "yes" if state["tensorboard_enabled"] else "no"
         resume_enabled = "yes" if state.get("resume") else "no"
+        eval_run_id = state.get("eval_run_id") or ""
+        profile_rollouts = "yes" if state.get("profile_rollouts") else "no"
+        benchmark_mode = "rollout_eval" if eval_run_id else ""
         script = (
             f"WANDB_ENABLED={wandb_enabled}\nTB_ENABLED={tb_enabled}\n"
-            f"RESUME_ENABLED={resume_enabled}\n" + script
+            f"RESUME_ENABLED={resume_enabled}\n"
+            f"EVAL_RUN_ID={shlex.quote(eval_run_id)}\n"
+            f"PROFILE_ROLLOUTS={profile_rollouts}\n"
+            f"BENCHMARK_MODE={shlex.quote(benchmark_mode)}\n" + script
         )
         journal.require_supervisor()
         if watcher.poll() is not None:

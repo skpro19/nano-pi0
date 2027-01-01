@@ -76,7 +76,17 @@ class RolloutTests(unittest.TestCase):
         }
         calls = []
 
-        def evaluate_parallel(*, policy, jobs, settings, width, batch_size):
+        def evaluate_parallel(
+            *,
+            policy,
+            jobs,
+            settings,
+            width,
+            batch_size,
+            pool=None,
+            use_shared_memory=True,
+            use_soft_reset=True,
+            sticky_task_routing=True):
             self.assertFalse(model.training)
             calls.append((jobs, width, batch_size, settings))
             return [

@@ -148,7 +148,17 @@ class CheckpointEvaluationTests(unittest.TestCase):
                 "task_files": {"task_a": Path("a.hdf5"), "task_b": Path("b.hdf5")},
             }
 
-        def evaluate_rollouts(*, model, normalizer, device, task_files, settings):
+        def evaluate_rollouts(
+            *,
+            model,
+            normalizer,
+            device,
+            task_files,
+            settings,
+            pool=None,
+            use_shared_memory=True,
+            use_soft_reset=True,
+            sticky_task_routing=True):
             events.append(("eval", model))
             return fake_trials(model=model, settings=settings)
 
@@ -225,7 +235,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             patch.object(
                 checkpoint_evaluation,
                 "evaluate_rollouts",
-                side_effect=lambda *, model, normalizer, device, task_files, settings: [
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: [
                     {"task": "task_a", "state_index": 0, "env_seed": 1, "policy_seed": 2,
                      "success": True, "steps": 4, "exit_reason": "success"},
                     {"task": "task_b", "state_index": 0, "env_seed": 3, "policy_seed": 4,
@@ -296,7 +306,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             patch.object(
                 checkpoint_evaluation,
                 "evaluate_rollouts",
-                side_effect=lambda *, model, normalizer, device, task_files, settings: fake_trials(
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: fake_trials(
                     model=model, settings=settings
                 ),
             ),
@@ -408,7 +418,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             patch.object(
                 checkpoint_evaluation,
                 "evaluate_rollouts",
-                side_effect=lambda *, model, normalizer, device, task_files, settings: fake_trials(
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: fake_trials(
                     model=model, settings=settings
                 ),
             ),
@@ -494,7 +504,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             patch.object(
                 checkpoint_evaluation,
                 "evaluate_rollouts",
-                side_effect=lambda *, model, normalizer, device, task_files, settings: [
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: [
                     {"task": "task_a", "state_index": 0, "env_seed": 1, "policy_seed": 2,
                      "success": True, "steps": 1, "exit_reason": "success"},
                     {"task": "task_a", "state_index": 1, "env_seed": 3, "policy_seed": 4,
@@ -573,7 +583,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             patch.object(
                 checkpoint_evaluation,
                 "evaluate_rollouts",
-                side_effect=lambda *, model, normalizer, device, task_files, settings: [
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: [
                     {"task": "task_a", "state_index": 0, "env_seed": 1, "policy_seed": 2,
                      "success": True, "steps": 1, "exit_reason": "success"},
                     {"task": "task_a", "state_index": 1, "env_seed": 3, "policy_seed": 4,
@@ -648,6 +658,101 @@ class CheckpointEvaluationTests(unittest.TestCase):
         self.assertEqual(args.output_dir, Path("outputs/evaluations"))
         self.assertEqual(args.run_id, "eval-test")
         self.assertEqual(args.seed, 7)
+
+    def test_p1_pool_and_shared_memory_toggles_are_wired_across_checkpoints(self):
+        """Persistent workers share one RolloutPool across checkpoints; P1 and P2 toggles forward cleanly."""
+        seen_pools = []
+        seen_flags = []
+
+        def load_policy(*, ckpt_path, device, vlm=None):
+            return {
+                "model": ckpt_path.name,
+                "normalizer": object(),
+                "task_files": {"task_a": Path("a.hdf5"), "task_b": Path("b.hdf5")},
+            }
+
+        def evaluate_rollouts(
+            *,
+            model,
+            normalizer,
+            device,
+            task_files,
+            settings,
+            pool=None,
+            use_shared_memory=True,
+            use_soft_reset=True,
+            sticky_task_routing=True):
+            seen_pools.append(pool)
+            seen_flags.append((use_shared_memory, use_soft_reset, sticky_task_routing))
+            return fake_trials(model="policy-1", settings=settings)
+
+        with (
+            patch.object(checkpoint_evaluation, "load_policy", side_effect=load_policy),
+            patch.object(checkpoint_evaluation, "evaluate_rollouts", side_effect=evaluate_rollouts),
+        ):
+            evaluate_checkpoints(
+                checkpoint_paths=[self.ckpt1, self.ckpt2],
+                output_dir=self.root / "evaluations",
+                device=torch.device("cpu"),
+                run_id="eval-p1-p2-on",
+                log_metrics=False,
+            )
+            evaluate_checkpoints(
+                checkpoint_paths=[self.ckpt1, self.ckpt2],
+                output_dir=self.root / "evaluations",
+                device=torch.device("cpu"),
+                run_id="eval-p1-p2-off",
+                log_metrics=False,
+                persistent_workers=False,
+                use_shared_memory=False,
+                use_soft_reset=False,
+                sticky_task_routing=False,
+            )
+
+        self.assertIsNotNone(seen_pools[0])
+        self.assertIs(seen_pools[0], seen_pools[1])
+        self.assertTrue(seen_pools[0].use_soft_reset)
+        self.assertEqual(seen_flags[:2], [(True, True, True), (True, True, True)])
+        self.assertEqual(seen_pools[2:], [None, None])
+        self.assertEqual(seen_flags[2:], [(False, False, False), (False, False, False)])
+
+    def test_reuse_vlm_passes_first_vlm_to_subsequent_checkpoints(self):
+        """When reuse_vlm=True, the first checkpoint's frozen VLM is forwarded to later loads."""
+        sentinel_vlm = object()
+        received_vlms = []
+
+        class FakeModel:
+            def __init__(self, vlm):
+                self.vlm = vlm
+
+        def load_policy(*, ckpt_path, device, vlm=None):
+            received_vlms.append(vlm)
+            return {
+                "model": FakeModel(vlm or sentinel_vlm),
+                "normalizer": object(),
+                "task_files": {"task_a": Path("a.hdf5"), "task_b": Path("b.hdf5")},
+            }
+
+        with (
+            patch.object(checkpoint_evaluation, "load_policy", side_effect=load_policy),
+            patch.object(
+                checkpoint_evaluation,
+                "evaluate_rollouts",
+                side_effect=lambda *, model, normalizer, device, task_files, settings, pool=None, use_shared_memory=True, use_soft_reset=True, sticky_task_routing=True: fake_trials(
+                    model="policy-1", settings=settings
+                ),
+            ),
+        ):
+            evaluate_checkpoints(
+                checkpoint_paths=[self.ckpt1, self.ckpt2],
+                output_dir=self.root / "evaluations",
+                device=torch.device("cpu"),
+                run_id="eval-reuse-vlm",
+                log_metrics=False,
+                reuse_vlm=True,
+            )
+
+        self.assertEqual(received_vlms, [None, sentinel_vlm])
 
 
 if __name__ == "__main__":

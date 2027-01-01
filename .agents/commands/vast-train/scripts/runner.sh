@@ -100,21 +100,25 @@ export NANO_PI0_BACKUP_STATE="$CONTROL_DIR/state"
 
 # The uploaded config is renamed; only an exact copy selects a dedicated entrypoint.
 entrypoint=scripts/train.py
-for spec in \
-  "configs/benchmark-rollouts.yaml:scripts/benchmark_rollouts.py" \
-  "configs/benchmark-followup.yaml:scripts/benchmark_followup.py" \
-  "configs/benchmark-evaluation.yaml:scripts/benchmark_evaluation.py" \
-  "configs/benchmark-dataloader.yaml:scripts/benchmark_dataloader.py"; do
-  config_path="${spec%%:*}"
-  script_path="${spec#*:}"
-  cmp -s "$TRAIN_CONFIG" "$config_path"
-  compare_status=$?
-  if [ "$compare_status" -eq 0 ]; then
-    entrypoint="$script_path"
-    break
-  fi
-  test "$compare_status" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
-done
+if [ -n "${EVAL_RUN_ID:-}" ]; then
+  entrypoint=scripts/vast_eval.py
+else
+  for spec in \
+    "configs/benchmark-rollouts.yaml:scripts/benchmark_rollouts.py" \
+    "configs/benchmark-followup.yaml:scripts/benchmark_followup.py" \
+    "configs/benchmark-evaluation.yaml:scripts/benchmark_evaluation.py" \
+    "configs/benchmark-dataloader.yaml:scripts/benchmark_dataloader.py"; do
+    config_path="${spec%%:*}"
+    script_path="${spec#*:}"
+    cmp -s "$TRAIN_CONFIG" "$config_path"
+    compare_status=$?
+    if [ "$compare_status" -eq 0 ]; then
+      entrypoint="$script_path"
+      break
+    fi
+    test "$compare_status" -eq 1 || { echo "ERROR: cannot compare training configs" >&2; exit 1; }
+  done
+fi
 
 setsid bash -c '
   set -o pipefail
@@ -134,7 +138,16 @@ setsid bash -c '
       export WANDB_API_KEY WANDB_MODE=online WANDB_BASE_URL=https://api.wandb.ai
     fi
     local -a args=("$1" --config "$TRAIN_CONFIG")
-    if [ "${RESUME_ENABLED:-no}" = yes ]; then
+    if [ -n "${EVAL_RUN_ID:-}" ]; then
+      set -a
+      # shellcheck disable=SC1091
+      source "$2/s3-env.env"
+      set +a
+      args+=(--source-run-id "$EVAL_RUN_ID")
+      if [ "${PROFILE_ROLLOUTS:-no}" = yes ]; then
+        args+=(--profile-rollouts)
+      fi
+    elif [ "${RESUME_ENABLED:-no}" = yes ]; then
       [ "$1" = scripts/train.py ] && [ -s "$2/resume.pt" ] || exit 1
       args+=(--resume "$2/resume.pt")
     fi

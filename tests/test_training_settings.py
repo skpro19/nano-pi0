@@ -59,7 +59,7 @@ def make_settings(**overrides):
         },
         "log_every_n_steps": 1,
         "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
-        "wandb": {"enabled": True, "project": "nano-pi0"},
+        "wandb": {"enabled": True, "project": "nano-pi0", "group": "v0-baseline"},
     }
     settings.update(overrides)
     return settings
@@ -89,7 +89,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["log_every_n_steps"], 1)
         self.assertFalse(config["tensorboard"]["enabled"])
         self.assertEqual(config["tensorboard"]["log_dir"], "outputs/tensorboard")
-        self.assertEqual(config["wandb"], {"enabled": True, "project": "nano-pi0"})
+        self.assertEqual(config["wandb"], {"enabled": True, "project": "nano-pi0", "group": "v0-baseline"})
 
     def test_training_and_benchmark_logging_defaults(self):
         """Keep benchmark logging local and preserve each workload's reporting interval."""
@@ -105,7 +105,14 @@ class ConfigTests(unittest.TestCase):
                 benchmark = filename.startswith("benchmark-")
                 self.assertEqual(config["log_every_n_steps"], interval)
                 self.assertEqual(config["tensorboard"]["enabled"], benchmark)
-                self.assertEqual(config["wandb"], {"enabled": not benchmark, "project": "nano-pi0"})
+                self.assertEqual(
+                    config["wandb"],
+                    {
+                        "enabled": not benchmark,
+                        "project": "nano-pi0",
+                        "group": "benchmark" if benchmark else "v0-baseline",
+                    },
+                )
 
     def test_missing_required_keys_fail(self):
         """Both top-level and nested required settings must be present."""
@@ -138,6 +145,7 @@ class ConfigTests(unittest.TestCase):
             ("tensorboard", "log_dir"),
             ("wandb", "enabled"),
             ("wandb", "project"),
+            ("wandb", "group"),
         ):
             settings = make_settings()
             del settings[section][key]
@@ -322,11 +330,17 @@ class ConfigTests(unittest.TestCase):
 
         for key, value in [
             ("enabled", 1), ("enabled", "false"), ("project", None), ("project", ""), ("project", "  "),
+            ("group", None), ("group", ""), ("group", "  "), ("name", 123),
         ]:
-            wandb = {"enabled": False, "project": "nano-pi0", key: value}
+            wandb = {"enabled": False, "project": "nano-pi0", "group": "v0-baseline", key: value}
             with self.subTest(section="wandb", key=key, value=value):
                 with self.assertRaisesRegex(ValueError, f"wandb.{key}"):
                     self.load_settings(wandb=wandb)
+
+        for value in (None, "", "  ", "v0-baseline__d128"):
+            wandb = {"enabled": False, "project": "nano-pi0", "group": "v0-baseline", "name": value}
+            with self.subTest(section="wandb", name=value):
+                self.assertEqual(self.load_settings(wandb=wandb)["wandb"]["name"], value)
 
         base_rollout = make_settings()["rollout"]
         for key, value in [

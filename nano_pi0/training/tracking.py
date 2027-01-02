@@ -119,10 +119,14 @@ def wandb_writer(*, config, run_id, tensorboard, resume_state=None):
 
     directory = PROJECT_ROOT / "outputs"
     directory.mkdir(exist_ok=True)
+    # Fall back to run_id when wandb.name is omitted, null, or blank.
+    raw_name = settings.get("name")
+    run_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else run_id
     init_kwargs = {
         "project": settings["project"],
         "id": run_id,
-        "name": run_id,
+        "name": run_name,
+        "group": settings["group"],
         "config": config,
         "dir": str(directory),
         "settings": wandb.Settings(console="off", disable_code=True, save_code=False, finish_timeout=60),

@@ -26,7 +26,7 @@ class EvaluationTrackingTests(unittest.TestCase):
 
     def test_same_wandb_run_for_training_and_four_tasks(self):
         """Simulate the original four-task dashboard without accessing W&B."""
-        config = {"wandb": {"enabled": True, "project": "nano-pi0"}}
+        config = {"wandb": {"enabled": True, "project": "nano-pi0", "group": "v0-baseline"}}
         metrics = {f"rollout/task_{i}/success_rate": 0.5 for i in range(4)}
         metrics["rollout/overall/success_rate"] = 0.5
         with patch("wandb.init") as init:

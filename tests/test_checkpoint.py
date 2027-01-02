@@ -139,7 +139,7 @@ class CheckpointTests(unittest.TestCase):
             "validation": {"enabled": True, "fraction": 0.33, "every_n_steps": 1},
             "log_every_n_steps": 1,
             "tensorboard": {"enabled": True, "log_dir": str(self.root / "logs")},
-            "wandb": {"enabled": False, "project": "nano-pi0"},
+            "wandb": {"enabled": False, "project": "nano-pi0", "group": "v0-baseline"},
             "checkpoint": {
                 "enabled": True,
                 "save_dir": str(self.root / "checkpoints"),

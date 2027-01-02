@@ -66,7 +66,7 @@ def make_config(
             "save_every_n_steps": 1,
         },
         "tensorboard": {"enabled": tensorboard_enabled, "log_dir": log_dir},
-        "wandb": {"enabled": wandb_enabled, "project": "nano-pi0"},
+        "wandb": {"enabled": wandb_enabled, "project": "nano-pi0", "group": "v0-baseline"},
     }
 
 

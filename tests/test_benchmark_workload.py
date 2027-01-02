@@ -32,7 +32,7 @@ def _config():
         },
         "log_every_n_steps": 10,
         "tensorboard": {"enabled": False, "log_dir": "outputs/tensorboard"},
-        "wandb": {"enabled": True, "project": "nano-pi0"},
+        "wandb": {"enabled": True, "project": "nano-pi0", "group": "benchmark"},
     }
 
 

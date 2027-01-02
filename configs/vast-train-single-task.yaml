@@ -60,3 +60,4 @@ tensorboard:
 wandb:
   enabled: true
   project: nano-pi0
+  group: v0-baseline

@@ -241,7 +241,13 @@ def evaluate_checkpoints(
     wandb_config = (
         config
         if log_metrics
-        else {"wandb": {"enabled": False, "project": config.get("wandb", {}).get("project", "nano-pi0")}}
+        else {
+            "wandb": {
+                "enabled": False,
+                "project": config.get("wandb", {}).get("project", "nano-pi0"),
+                "group": config.get("wandb", {}).get("group", "eval"),
+            }
+        }
     )
     with ExitStack() as stack:
         if existing_writers:

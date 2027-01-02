@@ -51,7 +51,8 @@ ROLLOUT_KEYS = (
 )
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir")
-WANDB_KEYS = ("enabled", "project")
+WANDB_KEYS = ("enabled", "project", "group")
+WANDB_OPTIONAL_KEYS = ("name",)
 
 
 def _require_keys(*, mapping, keys, scope):
@@ -88,9 +89,12 @@ def load_config(*, path=CONFIG_PATH):
         ("rollout", ROLLOUT_KEYS),
         ("checkpoint", CHECKPOINT_KEYS),
         ("tensorboard", TENSORBOARD_KEYS),
-        ("wandb", WANDB_KEYS),
     ):
         _require_exact_keys(mapping=config[section], keys=keys, scope=section)
+    _require_keys(mapping=config["wandb"], keys=WANDB_KEYS, scope="wandb")
+    unknown_wandb = [key for key in config["wandb"] if key not in WANDB_KEYS + WANDB_OPTIONAL_KEYS]
+    if unknown_wandb:
+        raise ValueError(f"Unknown wandb key(s): {', '.join(unknown_wandb)}")
     validate_config(config)
     return config
 
@@ -246,3 +250,7 @@ def validate_config(config):
         raise ValueError("wandb.enabled must be a boolean")
     if not isinstance(wandb["project"], str) or not wandb["project"].strip():
         raise ValueError("wandb.project must be a non-empty string")
+    if not isinstance(wandb["group"], str) or not wandb["group"].strip():
+        raise ValueError("wandb.group must be a non-empty string")
+    if "name" in wandb and wandb["name"] is not None and not isinstance(wandb["name"], str):
+        raise ValueError("wandb.name must be a string or null")

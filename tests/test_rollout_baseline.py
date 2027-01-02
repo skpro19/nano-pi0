@@ -17,6 +17,7 @@ class BenchmarkTest(unittest.TestCase):
         expected["num_steps"] = 800
         expected["tensorboard"]["enabled"] = True
         expected["wandb"]["enabled"] = False
+        expected["wandb"]["group"] = "benchmark"
         expected["validation"]["enabled"] = True
         # benchmark-dataloader.yaml pins this file's exact bytes, including max_env_steps.
         expected["rollout"]["enabled"] = True

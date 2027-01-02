@@ -43,7 +43,7 @@ class SustainedTest(unittest.TestCase):
         config = {"num_steps": 800, "rollout": {"enabled": True}, "checkpoint": {"save_dir": "baseline"},
                   "validation": {}, "log_every_n_steps": 10,
                   "tensorboard": {"enabled": False, "log_dir": "baseline"},
-                  "wandb": {"enabled": True, "project": "nano-pi0"}}
+                  "wandb": {"enabled": True, "project": "nano-pi0", "group": "v0-baseline"}}
         original = copy.deepcopy(config)
         calls = []
         events = []

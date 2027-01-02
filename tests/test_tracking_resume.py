@@ -42,7 +42,7 @@ class WandbResumeTest(unittest.TestCase):
         """Replace both native W&B entry points and isolate local outputs."""
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(tracking, "PROJECT_ROOT", self.root))
-        self.config = {"wandb": {"enabled": True, "project": "nano-pi0"}}
+        self.config = {"wandb": {"enabled": True, "project": "nano-pi0", "group": "v0-baseline"}}
         self.run = FakeRun()
         self.init = self.enterContext(mock.patch("wandb.init"))
         self.init.return_value.__enter__.return_value = self.run
@@ -61,6 +61,7 @@ class WandbResumeTest(unittest.TestCase):
             writer.commit()
         self.assertEqual(self.init.call_args.kwargs["id"], "fresh-id")
         self.assertEqual(self.init.call_args.kwargs["name"], "fresh-id")
+        self.assertEqual(self.init.call_args.kwargs["group"], "v0-baseline")
         self.assertNotIn("resume", self.init.call_args.kwargs)
         self.api.assert_not_called()
         self.assertEqual(self.run.logged, [{"global_step": 1, "train/loss": 1.5}])
@@ -150,6 +151,22 @@ class WandbResumeTest(unittest.TestCase):
                 resume_state={"global_step": 1},
             ):
                 pass
+
+    def test_custom_and_blank_name_and_group(self):
+        """Pass explicit names through and fall back to run_id for null or blank names."""
+        for raw_name, expected in (
+            ("custom-run", "custom-run"),
+            ("  trimmed-run  ", "trimmed-run"),
+            (None, "run-1"),
+            ("", "run-1"),
+            ("   ", "run-1"),
+        ):
+            config = {"wandb": {"enabled": True, "project": "nano-pi0", "group": "v1-hygiene", "name": raw_name}}
+            with self.subTest(raw_name=raw_name):
+                with wandb_writer(config=config, run_id="run-1", tensorboard=None):
+                    pass
+                self.assertEqual(self.init.call_args.kwargs["name"], expected)
+                self.assertEqual(self.init.call_args.kwargs["group"], "v1-hygiene")
 
     def test_disabled_writer_ignores_resume_state(self):
         """Disabled W&B still yields None and never touches the SDK."""

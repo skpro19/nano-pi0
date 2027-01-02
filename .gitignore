@@ -35,3 +35,6 @@ htmlcov/
 
 # Local MCP plugin setup
 /.agents/plugins/context7/
+
+# Local experiment configs
+/configs/

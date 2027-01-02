@@ -1,0 +1,64 @@
+batch_size: 2
+shuffle: true
+num_workers: 0
+pin_memory: false
+drop_last: false
+persistent_workers: false
+num_steps: 9  # Save at 1 (safety), 2, 4, 6, 8 and 9 (off-cadence final).
+learning_rate: 0.001
+seed: 42
+
+dataset:
+  root: datasets/libero_spatial
+  tasks:
+    - pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
+    - pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate
+
+model:
+  action_chunk_size: 50
+  action_expert:
+    d_model: 128
+    nhead: 4
+    num_layers: 10
+
+vlm:
+  revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
+
+vlm_feature_cache:
+  enabled: false  # Skip full-dataset feature extraction for nine training steps.
+  directory: outputs/features
+  shard_rows: 4096
+  gpu_resident: false
+
+validation:
+  enabled: false
+  fraction: 0.5
+  every_n_steps: 2
+
+rollout:
+  enabled: true
+  num_evaluations: 2  # Expect only steps 4 and 9, with two episodes each.
+  reuse_vlm: false
+  num_envs: 2
+  batch_size: 2
+  trials_per_task: 1
+  max_env_steps: 20
+  execute_action_steps: 20
+  num_action_steps: 10
+  seed: 42
+
+checkpoint:
+  enabled: true
+  save_dir: outputs/checkpoints
+  save_every_n_steps: 2
+
+log_every_n_steps: 1
+
+tensorboard:
+  enabled: false
+  log_dir: outputs/tensorboard
+
+wandb:
+  enabled: true
+  project: nano-pi0
+  group: smoke

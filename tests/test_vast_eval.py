@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -34,12 +35,20 @@ class VastEvalWorkflowTests(unittest.TestCase):
         args = workflow.parse_args(argv=[
             "--config", "configs/vast-train.yaml",
             "--eval-run", "2026-12-30_01-45-36-477828-v17",
-            "--profile-rollouts",
+            "--checkpoint-step", "70000",
             "--plan",
         ])
         self.assertEqual(args.eval_run, "2026-12-30_01-45-36-477828-v17")
-        self.assertTrue(args.profile_rollouts)
+        self.assertEqual(args.checkpoint_step, 70000)
+        self.assertFalse(args.profile_rollouts)
         self.assertTrue(args.plan)
+        profile_args = workflow.parse_args(argv=[
+            "--config", "configs/vast-train.yaml",
+            "--eval-run", "2026-12-30_01-45-36-477828-v17",
+            "--profile-rollouts",
+        ])
+        self.assertTrue(profile_args.profile_rollouts)
+        self.assertIsNone(profile_args.checkpoint_step)
 
         with self.assertRaises(SystemExit):
             workflow.parse_args(argv=[
@@ -57,6 +66,24 @@ class VastEvalWorkflowTests(unittest.TestCase):
                 "--config", "configs/vast-train.yaml",
                 "--eval-run", "../escape",
             ])
+        with self.assertRaises(SystemExit):
+            workflow.parse_args(argv=[
+                "--config", "configs/vast-train.yaml",
+                "--checkpoint-step", "70000",
+            ])
+        with self.assertRaises(SystemExit):
+            workflow.parse_args(argv=[
+                "--config", "configs/vast-train.yaml",
+                "--eval-run", "run-a",
+                "--checkpoint-step", "70000",
+                "--profile-rollouts",
+            ])
+        with self.assertRaises(SystemExit):
+            workflow.parse_args(argv=[
+                "--config", "configs/vast-train.yaml",
+                "--eval-run", "run-a",
+                "--checkpoint-step", "0",
+            ])
 
     def test_create_iteration_records_rollout_eval_mode_and_plan_summary(self):
         with TemporaryDirectory() as tmp:
@@ -73,19 +100,34 @@ class VastEvalWorkflowTests(unittest.TestCase):
                     expected_commit=None,
                     branch="main",
                     eval_run="2026-12-30_01-45-36-477828-v17",
-                    profile_rollouts=True,
+                    checkpoint_step=70000,
                 )
             self.assertEqual(manifest["mode"], "rollout_eval")
             self.assertEqual(manifest["eval_run_id"], "2026-12-30_01-45-36-477828-v17")
-            self.assertTrue(manifest["profile_rollouts"])
+            self.assertEqual(manifest["checkpoint_step"], 70000)
+            self.assertFalse(manifest["profile_rollouts"])
             self.assertEqual(state["eval_run_id"], "2026-12-30_01-45-36-477828-v17")
-            self.assertTrue(state["profile_rollouts"])
+            self.assertEqual(state["checkpoint_step"], 70000)
+            self.assertFalse(state["profile_rollouts"])
             state["remote_run_name"] = "eval-demo"
             state["tensorboard_enabled"] = False
             workflow.write_summary(directory=run_dir, manifest=manifest, state=state)
             summary = (run_dir / "summary.txt").read_text(encoding="utf-8")
-            self.assertIn("Eval source run: 2026-12-30_01-45-36-477828-v17 (profile=yes)", summary)
+            self.assertIn(
+                "Eval source run: 2026-12-30_01-45-36-477828-v17 (step=70000, profile=no)",
+                summary,
+            )
             self.assertIn("S3 vast-eval: s3://nano-pi0/runs/eval-demo/vast-eval/", summary)
+
+
+    def test_verify_eval_source_run_requires_exact_checkpoint_step(self):
+        journal = type("Journal", (), {"run": lambda self, **kwargs: type(
+            "Result", (), {"stdout": "2027-01-02 05:25:01 33536663 step_00070000.pt\n"})()})()
+        workflow.verify_eval_source_run(
+            journal=journal, run_id="src-run", checkpoint_step=70000)
+        with self.assertRaisesRegex(workflow.Blocked, "step_00012300.pt not found"):
+            workflow.verify_eval_source_run(
+                journal=journal, run_id="src-run", checkpoint_step=12300)
 
 
 class VastEvalBackupTests(unittest.TestCase):
@@ -193,10 +235,12 @@ class VastEvalScriptTests(unittest.TestCase):
             fake_ckpt.write_bytes(b"ckpt")
             seen = {}
 
-            def fake_eval(*, checkpoint_paths, output_dir, device, run_id, log_metrics, reuse_vlm=None):
+            def fake_eval(
+                *, checkpoint_paths, config, output_dir, device, run_id, log_metrics, reuse_vlm=None):
                 seen["run_id"] = run_id
                 seen["log_metrics"] = log_metrics
                 seen["reuse_vlm"] = reuse_vlm
+                seen["execute_action_steps"] = config["rollout"]["execute_action_steps"]
                 return {
                     "run_id": run_id,
                     "run_dir": str(output_dir / run_id),
@@ -232,6 +276,135 @@ class VastEvalScriptTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(seen["log_metrics"])
             self.assertTrue(seen["run_id"].startswith("eval-src-run-"))
+            self.assertEqual(seen["execute_action_steps"], 10)
+            protocol = json.loads((root / "out" / seen["run_id"] / "protocol.json").read_text())
+            self.assertEqual(protocol["rollout_protocol"]["execute_action_steps"], 10)
+            self.assertIsNone(protocol["checkpoint_step"])
+
+
+    def test_checkpoint_step_selects_single_snapshot_and_records_protocol(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "train.yaml"
+            config_path.write_text(
+                (REPO / "configs/baseline-exec5.yaml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            fake_ckpt = root / "step_00070000.pt"
+            fake_ckpt.write_bytes(b"ckpt")
+            seen = {}
+            list_calls = {}
+
+            def fake_list(*, source_run_id, checkpoint_step=None):
+                list_calls["source_run_id"] = source_run_id
+                list_calls["checkpoint_step"] = checkpoint_step
+                return [(70000, fake_ckpt.name)]
+
+            def fake_eval(
+                    *, checkpoint_paths, config, output_dir, device, run_id, log_metrics, reuse_vlm=None):
+                seen["checkpoint_paths"] = checkpoint_paths
+                seen["execute_action_steps"] = config["rollout"]["execute_action_steps"]
+                return {
+                    "run_id": run_id,
+                    "run_dir": str(output_dir / run_id),
+                    "results": {
+                        "run_id": run_id,
+                        "protocol": {"execute_action_steps": 5},
+                        "checkpoints": [{
+                            "checkpoint": str(fake_ckpt),
+                            "filename": fake_ckpt.name,
+                            "checkpoint_run_id": "src-run",
+                            "step": 70000,
+                            "sha256": "a" * 64,
+                            "protocol": {"execute_action_steps": 5},
+                            "duration_sec": 10.0,
+                            "summary": {
+                                "overall": {"success_rate": 0.5, "successes": 1, "trials": 2},
+                                "per_task": {"t1": {"success_rate": 0.5, "successes": 1, "trials": 2}},
+                            },
+                        }],
+                    },
+                }
+
+            with (
+                patch.object(vast_eval, "_list_s3_snapshots", side_effect=fake_list),
+                patch.object(vast_eval, "_download_checkpoints", return_value=[fake_ckpt]),
+                patch.object(vast_eval.torch.cuda, "is_available", return_value=True),
+                patch.object(vast_eval, "evaluate_checkpoints", side_effect=fake_eval),
+            ):
+                rc = vast_eval.main(argv=[
+                    "--config", str(config_path),
+                    "--source-run-id", "src-run",
+                    "--checkpoint-step", "70000",
+                    "--output-root", str(root / "out"),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(list_calls["checkpoint_step"], 70000)
+            self.assertEqual(seen["checkpoint_paths"], [fake_ckpt])
+            self.assertEqual(seen["execute_action_steps"], 5)
+            run_name = next((root / "out").iterdir()).name
+            protocol = json.loads((root / "out" / run_name / "protocol.json").read_text())
+            self.assertEqual(protocol["checkpoint_step"], 70000)
+            self.assertEqual(protocol["rollout_protocol"]["execute_action_steps"], 5)
+
+    def test_list_snapshots_filters_exact_checkpoint_step(self):
+        listing = (
+            "2027-01-02 05:25:00 33536663 step_00000200.pt\n"
+            "2027-01-02 05:25:01 33536663 step_00070000.pt\n"
+            "2027-01-02 05:25:02 33536663 latest.pt\n"
+        )
+        completed = type("Proc", (), {"stdout": listing})()
+        with patch.object(vast_eval.subprocess, "run", return_value=completed):
+            self.assertEqual(
+                vast_eval._list_s3_snapshots(source_run_id="src-run", checkpoint_step=70000),
+                [(70000, "step_00070000.pt")],
+            )
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint step 123 not found"):
+                vast_eval._list_s3_snapshots(source_run_id="src-run", checkpoint_step=123)
+
+
+class VastEvalRunnerTests(unittest.TestCase):
+    def test_runner_forwards_checkpoint_step_to_vast_eval(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = root / ".vast-train"
+            (control / "logs").mkdir(parents=True)
+            (control / "state").mkdir()
+            (control / "train-config.yaml").write_text("training\n", encoding="utf-8")
+            (control / "s3-env.env").write_text("", encoding="utf-8")
+            uv = root / "uv"
+            uv.write_text(
+                "#!/bin/bash\n"
+                "while ! test -f .vast-train/state/run-status; do sleep 0.01; done\n"
+                "printf '%s ' \"$@\" > arguments\n",
+                encoding="utf-8",
+            )
+            uv.chmod(0o700)
+            runner = (SCRIPTS / "runner.sh").read_text(encoding="utf-8")
+            runner = runner.replace("/workspace/nano-pi0", str(root))
+            runner = runner.replace("/root/.local/bin/uv", str(uv))
+            runner = runner.replace("sleep 2", "sleep 0.1")
+            result = subprocess.run(
+                ["bash", "-c", runner],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env={
+                    **os.environ,
+                    "TRAIN_CONFIG": str(control / "train-config.yaml"),
+                    "EVAL_RUN_ID": "src-run",
+                    "EVAL_CHECKPOINT_STEP": "70000",
+                    "PROFILE_ROLLOUTS": "no",
+                    "WANDB_ENABLED": "no",
+                    "RESUME_ENABLED": "no",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / "arguments").read_text(encoding="utf-8")
+            self.assertIn("scripts/vast_eval.py", arguments)
+            self.assertIn("--source-run-id src-run", arguments)
+            self.assertIn("--checkpoint-step 70000", arguments)
+            self.assertNotIn("--profile-rollouts", arguments)
 
 
 if __name__ == "__main__":

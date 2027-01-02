@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from nano_pi0.checkpoint_evaluation import CHECKPOINT_FILENAME, evaluate_checkpoints
 from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
 from nano_pi0.training.checkpoint import read_checkpoint
-from nano_pi0.training.config import load_config
+from nano_pi0.training.config import evaluation_protocol, load_config
 
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "outputs/vast-eval"
 PROFILE_CHECKPOINT_COUNT = 4
@@ -59,6 +59,11 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
         help="Root directory where the evaluation run folder is written",
     )
     parser.add_argument(
+        "--checkpoint-step",
+        type=int,
+        help="Evaluate only this exact step_XXXXXXXX.pt snapshot from the source run",
+    )
+    parser.add_argument(
         "--profile-rollouts",
         action="store_true",
         help="Run the full P0/P1/P2 ablation matrix instead of a single evaluation pass",
@@ -77,7 +82,13 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Internal worker mode: directory for one arm's evaluation output",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.checkpoint_step is not None:
+        if args.checkpoint_step < 1:
+            parser.error("--checkpoint-step must be a positive integer")
+        if args.profile_rollouts:
+            parser.error("--checkpoint-step cannot be combined with --profile-rollouts")
+    return args
 
 
 def _sha256_file(path: Path) -> str:
@@ -110,8 +121,11 @@ def _s3_settings() -> tuple[str, str]:
     return bucket, region
 
 
-def _list_s3_snapshots(*, source_run_id: str) -> list[tuple[int, str]]:
-    """List step_XXXXXXXX.pt objects for source_run_id in ascending step order."""
+def _list_s3_snapshots(
+    *,
+    source_run_id: str,
+    checkpoint_step: int | None = None) -> list[tuple[int, str]]:
+    """List step_XXXXXXXX.pt objects for source_run_id, optionally filtering to one step."""
     bucket, region = _s3_settings()
     prefix = f"s3://{bucket}/checkpoints/{source_run_id}/"
     result = subprocess.run(
@@ -130,6 +144,12 @@ def _list_s3_snapshots(*, source_run_id: str) -> list[tuple[int, str]]:
         if match is not None:
             snapshots.append((int(match.group(1)), filename))
     snapshots.sort(key=lambda item: item[0])
+    if checkpoint_step is not None:
+        selected = [item for item in snapshots if item[0] == checkpoint_step]
+        if not selected:
+            raise RuntimeError(
+                f"Checkpoint step {checkpoint_step} not found at {prefix}")
+        return selected
     if not snapshots:
         raise RuntimeError(f"No step_XXXXXXXX.pt checkpoints found at {prefix}")
     return snapshots
@@ -173,7 +193,8 @@ def _arm_flags(*, arm_name: str) -> dict:
     raise ValueError(f"Unknown profile arm: {arm_name!r}")
 
 
-def _run_single_arm(*, arm_name: str, checkpoints: list[Path], output_dir: Path) -> dict:
+def _run_single_arm(
+    *, arm_name: str, checkpoints: list[Path], config: dict, output_dir: Path) -> dict:
     """Execute one isolated P0/P1/P2 benchmark arm on CUDA and persist timing & trial summaries."""
     if not torch.cuda.is_available():
         raise ValueError("CUDA is not available")
@@ -182,6 +203,7 @@ def _run_single_arm(*, arm_name: str, checkpoints: list[Path], output_dir: Path)
     started = perf_counter()
     outcome = evaluate_checkpoints(
         checkpoint_paths=checkpoints,
+        config=config,
         output_dir=output_dir,
         device=torch.device("cuda"),
         run_id=arm_name,
@@ -299,8 +321,13 @@ def main(*, argv: list[str] | None = None) -> int:
     if args.arm is not None:
         if args.arm_checkpoints is None or args.arm_output is None:
             raise ValueError("--arm requires --arm-checkpoints and --arm-output")
+        config = load_config(path=args.config)
         checkpoints = [Path(item) for item in json.loads(args.arm_checkpoints.read_text(encoding="utf-8"))]
-        _run_single_arm(arm_name=args.arm, checkpoints=checkpoints, output_dir=args.arm_output)
+        _run_single_arm(
+            arm_name=args.arm,
+            checkpoints=checkpoints,
+            config=config,
+            output_dir=args.arm_output)
         return 0
 
     _validate_run_id(run_id=args.source_run_id)
@@ -315,16 +342,25 @@ def main(*, argv: list[str] | None = None) -> int:
         "mode": "rollout_eval",
         "run_name": run_name,
         "source_run_id": args.source_run_id,
+        "checkpoint_step": args.checkpoint_step,
         "profile_rollouts": bool(args.profile_rollouts),
+        "rollout_protocol": evaluation_protocol(config=config),
         "config_sha256": _sha256_file(args.config),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     _atomic_write_json(path=run_dir / "protocol.json", value=protocol)
 
-    all_snapshots = _list_s3_snapshots(source_run_id=args.source_run_id)
-    budgeted = evaluation_snapshots(
-        snapshots=all_snapshots,
-        num_evaluations=config["rollout"]["num_evaluations"],
+    all_snapshots = _list_s3_snapshots(
+        source_run_id=args.source_run_id,
+        checkpoint_step=args.checkpoint_step,
+    )
+    budgeted = (
+        all_snapshots
+        if args.checkpoint_step is not None
+        else evaluation_snapshots(
+            snapshots=all_snapshots,
+            num_evaluations=config["rollout"]["num_evaluations"],
+        )
     )
     filenames = [filename for _, filename in budgeted]
     print(f"Downloading {len(filenames)} checkpoints from {args.source_run_id}...", flush=True)
@@ -347,6 +383,7 @@ def main(*, argv: list[str] | None = None) -> int:
             raise ValueError("CUDA is not available")
         outcome = evaluate_checkpoints(
             checkpoint_paths=local_checkpoints,
+            config=config,
             output_dir=run_dir,
             device=torch.device("cuda"),
             run_id=run_name,

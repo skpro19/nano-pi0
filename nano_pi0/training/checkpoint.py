@@ -176,6 +176,7 @@ class CheckpointRun:
             "train_loss": train_loss,
             "completed": step == self.config["num_steps"],
             "pending_metrics": dict(pending_metrics),
+            # Saved config is training provenance; evaluation uses its own explicit protocol.
             "config": self.config,
             "episode_split": self.split,
             "model_identity": self.identity,

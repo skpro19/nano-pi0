@@ -144,6 +144,9 @@ setsid bash -c '
       source "$2/s3-env.env"
       set +a
       args+=(--source-run-id "$EVAL_RUN_ID")
+      if [ -n "${EVAL_CHECKPOINT_STEP:-}" ]; then
+        args+=(--checkpoint-step "$EVAL_CHECKPOINT_STEP")
+      fi
       if [ "${PROFILE_ROLLOUTS:-no}" = yes ]; then
         args+=(--profile-rollouts)
       fi

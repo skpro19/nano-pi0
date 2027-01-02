@@ -77,7 +77,9 @@ if [ ! -e "$CONTROL/state/completed" ] && [ ! -e "$CONTROL/state/failed" ]; then
     pane=$(tmux new-session -d -s train -P -F '#{session_name} #{session_id} #{pane_id} #{pane_pid}' \
       -e TRAIN_CONFIG="$CONTROL/train-config.yaml" -e MUJOCO_GL=egl \
       -e WANDB_ENABLED="$WANDB_ENABLED" -e RESUME_ENABLED="$RESUME_ENABLED" \
-      -e EVAL_RUN_ID="${EVAL_RUN_ID:-}" -e PROFILE_ROLLOUTS="${PROFILE_ROLLOUTS:-no}" \
+      -e EVAL_RUN_ID="${EVAL_RUN_ID:-}" \
+      -e EVAL_CHECKPOINT_STEP="${EVAL_CHECKPOINT_STEP:-}" \
+      -e PROFILE_ROLLOUTS="${PROFILE_ROLLOUTS:-no}" \
       -- bash "$HELPERS/runner.sh")
     write_marker "$CONTROL/state/train-pane" "$pane"
     # tmux can return success even if the runner exits before installing its traps.

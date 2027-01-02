@@ -48,6 +48,8 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
                         help="resume training from s3://.../checkpoints/<RUN_ID>/latest.pt")
     parser.add_argument("--eval-run", metavar="RUN_ID",
                         help="evaluate rollouts only from s3://.../checkpoints/<RUN_ID>/")
+    parser.add_argument("--checkpoint-step", type=int, metavar="STEP",
+                        help="with --eval-run, evaluate only step_<STEP>.pt from the source run")
     parser.add_argument("--profile-rollouts", action="store_true",
                         help="with --eval-run, run the P0/P1/P2 rollout profiling matrix")
     parser.add_argument("--plan", action="store_true",
@@ -74,6 +76,13 @@ def parse_args(*, argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--resume and --eval-run cannot be combined")
     if args.profile_rollouts and args.eval_run is None:
         parser.error("--profile-rollouts requires --eval-run")
+    if args.checkpoint_step is not None:
+        if args.eval_run is None:
+            parser.error("--checkpoint-step requires --eval-run")
+        if args.checkpoint_step < 1:
+            parser.error("--checkpoint-step must be a positive integer")
+        if args.profile_rollouts:
+            parser.error("--checkpoint-step cannot be combined with --profile-rollouts")
     return args
 
 
@@ -219,8 +228,9 @@ def check_benchmark_pin(sha256: str) -> None:
         )
 
 
-def verify_eval_source_run(*, journal: Journal, run_id: str) -> None:
-    """Block before provisioning if the requested S3 checkpoint run has no step snapshots."""
+def verify_eval_source_run(
+    *, journal: Journal, run_id: str, checkpoint_step: int | None = None) -> None:
+    """Block before provisioning if the requested S3 checkpoint run lacks snapshots."""
     from workflow_common import PROFILE, REGION
     prefix = f"s3://{BUCKET}/{CHECKPOINT_BASE}/{run_id}/"
     result = journal.run(
@@ -229,12 +239,17 @@ def verify_eval_source_run(*, journal: Journal, run_id: str) -> None:
         description=f"Verify S3 source checkpoints for {run_id}",
         console_output=False,
     )
-    has_snapshot = any(
-        re.fullmatch(r"step_\d{8}\.pt", line.split()[-1])
+    snapshots = [
+        line.split()[-1]
         for line in result.stdout.splitlines()
-        if line.split()
-    )
-    if not has_snapshot:
+        if line.split() and re.fullmatch(r"step_\d{8}\.pt", line.split()[-1])
+    ]
+    if checkpoint_step is not None:
+        expected = f"step_{checkpoint_step:08d}.pt"
+        if expected not in snapshots:
+            raise Blocked(f"Checkpoint {expected} not found at {prefix}")
+        return
+    if not snapshots:
         raise Blocked(f"No step_XXXXXXXX.pt checkpoints found at {prefix}")
 
 
@@ -247,6 +262,7 @@ def create_iteration(
     branch: str,
     resume: str | None = None,
     eval_run: str | None = None,
+    checkpoint_step: int | None = None,
     profile_rollouts: bool = False) -> tuple[dict, dict, dict]:
     commit = git_preflight(journal=journal, expected=expected_commit, branch=branch)
     snapshot = directory / "inputs" / f"000-{source.name}"
@@ -285,6 +301,7 @@ def create_iteration(
     }
     if eval_run is not None:
         manifest["eval_run_id"] = eval_run
+        manifest["checkpoint_step"] = checkpoint_step
         manifest["profile_rollouts"] = bool(profile_rollouts)
     if resume is not None:
         if manifest["mode"] != "training" or any(
@@ -301,6 +318,7 @@ def create_iteration(
     state = {"version": 1, "status": "planned", "driver_status": "planned", "attempts": []}
     if eval_run is not None:
         state["eval_run_id"] = eval_run
+        state["checkpoint_step"] = checkpoint_step
         state["profile_rollouts"] = bool(profile_rollouts)
     journal.event(kind="iteration_created", iteration=directory.name, git_commit=commit,
                   config_steps=config.get("num_steps", 0))
@@ -329,9 +347,11 @@ def write_summary(*, directory: Path, manifest: dict, state: dict) -> None:
             f"sha256={resume.get('sha256', 'pending')})"
         )
     if manifest.get("eval_run_id"):
+        step = manifest.get("checkpoint_step")
         rows.append(
             f"Eval source run: {manifest['eval_run_id']} "
-            f"(profile={'yes' if manifest.get('profile_rollouts') else 'no'})"
+            f"(step={'all' if step is None else step}, "
+            f"profile={'yes' if manifest.get('profile_rollouts') else 'no'})"
         )
     if state.get("run"):
         run = state["run"]
@@ -398,6 +418,7 @@ def main(*, argv: list[str] | None = None) -> int:
                     branch=branch,
                     resume=args.resume,
                     eval_run=args.eval_run,
+                    checkpoint_step=args.checkpoint_step,
                     profile_rollouts=args.profile_rollouts,
                 )
                 save_state(directory=directory, manifest=manifest, state=state, journal=journal)
@@ -413,7 +434,11 @@ def main(*, argv: list[str] | None = None) -> int:
                 journal.set_stage(text="Local preflight and S3 bucket")
                 local_preflight(journal, config=config)
                 if args.eval_run is not None:
-                    verify_eval_source_run(journal=journal, run_id=args.eval_run)
+                    verify_eval_source_run(
+                        journal=journal,
+                        run_id=args.eval_run,
+                        checkpoint_step=args.checkpoint_step,
+                    )
                 if args.resume is not None:
                     journal.set_stage(text="Downloading and validating resume checkpoint")
                     resume = prepare_resume(

@@ -49,6 +49,16 @@ ROLLOUT_KEYS = (
     "num_action_steps",
     "seed",
 )
+# These rollout fields define one evaluation protocol; they are supplied explicitly at eval time.
+EVALUATION_PROTOCOL_KEYS = (
+    "trials_per_task",
+    "num_envs",
+    "batch_size",
+    "max_env_steps",
+    "execute_action_steps",
+    "num_action_steps",
+    "seed",
+)
 VALIDATION_KEYS = ("enabled", "fraction", "every_n_steps")
 TENSORBOARD_KEYS = ("enabled", "log_dir")
 WANDB_KEYS = ("enabled", "project", "group")
@@ -97,6 +107,45 @@ def load_config(*, path=CONFIG_PATH):
         raise ValueError(f"Unknown wandb key(s): {', '.join(unknown_wandb)}")
     validate_config(config)
     return config
+
+
+def validate_evaluation_protocol(*, protocol: dict, action_chunk_size: int) -> dict:
+    """Validate an explicit rollout evaluation protocol before any policy is loaded."""
+    if not isinstance(protocol, dict):
+        raise ValueError("Evaluation protocol must be a mapping")
+    _require_exact_keys(mapping=protocol, keys=EVALUATION_PROTOCOL_KEYS, scope="evaluation protocol")
+    for key in EVALUATION_PROTOCOL_KEYS:
+        if key == "seed":
+            continue
+        if type(protocol[key]) is not int or protocol[key] < 1:
+            raise ValueError(f"evaluation protocol {key} must be a positive integer")
+    if protocol["trials_per_task"] > BENCHMARK_STATES:
+        raise ValueError(f"evaluation protocol trials_per_task must not exceed {BENCHMARK_STATES}")
+    if protocol["batch_size"] > protocol["num_envs"]:
+        raise ValueError("evaluation protocol batch_size must not exceed num_envs")
+    if type(action_chunk_size) is not int or action_chunk_size < 1:
+        raise ValueError("model.action_chunk_size must be a positive integer")
+    if protocol["execute_action_steps"] > action_chunk_size:
+        raise ValueError("evaluation protocol execute_action_steps exceeds model.action_chunk_size")
+    if type(protocol["seed"]) is not int:
+        raise ValueError("evaluation protocol seed must be an integer")
+    return protocol
+
+
+def evaluation_protocol(*, config: dict) -> dict:
+    """Extract the explicit evaluation protocol from a config's rollout section."""
+    rollout = config.get("rollout")
+    if not isinstance(rollout, dict):
+        raise ValueError("Evaluation config is missing rollout settings")
+    missing = [key for key in EVALUATION_PROTOCOL_KEYS if key not in rollout]
+    if missing:
+        raise ValueError(f"Evaluation rollout settings missing key(s): {', '.join(missing)}")
+    model = config.get("model")
+    if not isinstance(model, dict) or "action_chunk_size" not in model:
+        raise ValueError("Evaluation config is missing model.action_chunk_size")
+    protocol = {key: rollout[key] for key in EVALUATION_PROTOCOL_KEYS}
+    return validate_evaluation_protocol(
+        protocol=protocol, action_chunk_size=model["action_chunk_size"])
 
 
 def dataset_paths(settings) -> dict[str, Path]:

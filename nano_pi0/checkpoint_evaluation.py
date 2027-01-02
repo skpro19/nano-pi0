@@ -16,20 +16,11 @@ from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoin
 from nano_pi0.inference import load_policy
 from nano_pi0.rollout_parallel import RolloutPool
 from nano_pi0.training.checkpoint import read_checkpoint
-from nano_pi0.training.config import PROJECT_ROOT
+from nano_pi0.training.config import PROJECT_ROOT, evaluation_protocol
 from nano_pi0.training.logging import tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.tracking import wandb_writer
 
-EVALUATION_ROLLOUT_KEYS = (
-    "trials_per_task",
-    "num_envs",
-    "batch_size",
-    "max_env_steps",
-    "execute_action_steps",
-    "num_action_steps",
-    "seed",
-)
 CHECKPOINT_FILENAME = re.compile(r"^step_(\d{8})\.pt$")
 _UNSET = object()
 
@@ -65,55 +56,34 @@ def _append_json_lines(*, path: Path, records) -> None:
         os.fsync(stream.fileno())
 
 
-def _protocol_settings(*, config: dict, seed: int | None) -> dict:
-    rollout = config.get("rollout")
-    if not isinstance(rollout, dict):
-        raise ValueError("Checkpoint config is missing rollout settings")
-    missing = [key for key in EVALUATION_ROLLOUT_KEYS if key not in rollout]
-    if missing:
-        raise ValueError(f"Checkpoint rollout settings missing key(s): {', '.join(missing)}")
-    settings = {key: rollout[key] for key in EVALUATION_ROLLOUT_KEYS}
-    if seed is not None:
-        settings["seed"] = seed
-    return settings
-
-
 def _validate_run_id(*, run_id) -> None:
     """Require one safe path segment before joining it into output/checkpoint paths."""
     if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
         raise ValueError("run_id must be a safe single path segment")
 
 
-def _validate_checkpoints(*, checkpoint_paths, seed: int | None):
-    """Validate one checkpoint at a time, keeping only lightweight metadata in memory."""
+def _validate_checkpoints(*, checkpoint_paths, config: dict):
+    """Validate checkpoints against the explicit evaluation config before policy load."""
     if not checkpoint_paths:
         raise ValueError("At least one checkpoint path is required")
     paths = [Path(path) for path in checkpoint_paths]
     if len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("Checkpoint paths must be unique")
     entries = []
-    baseline = None
+    baseline_identity = None
     for path in paths:
         state = read_checkpoint(path)
-        settings = _protocol_settings(config=state["config"], seed=seed)
-        current = {
-            "protocol": settings,
-            "model_identity": state["model_identity"],
-            "config": state["config"],
-        }
-        if baseline is None:
-            baseline = current
-        else:
-            if settings != baseline["protocol"]:
-                raise ValueError("Checkpoints have different rollout evaluation protocols")
-            if current["model_identity"] != baseline["model_identity"]:
-                raise ValueError("Checkpoints have different model identities")
-            for section in ("dataset", "model", "vlm"):
-                if current["config"].get(section) != baseline["config"].get(section):
-                    raise ValueError(f"Checkpoints have different {section} settings")
+        identity = state["model_identity"]
+        if baseline_identity is None:
+            baseline_identity = identity
+        elif identity != baseline_identity:
+            raise ValueError("Checkpoints have different model identities")
+        # Saved checkpoint config is training provenance; only policy identity must match.
+        for section in ("dataset", "model", "vlm"):
+            if state["config"].get(section) != config.get(section):
+                raise ValueError(f"Checkpoint config does not match evaluation config: {section}")
         entries.append({
             "path": path,
-            "protocol": settings,
             "state": {
                 "global_step": state["global_step"],
                 "run_id": state.get("run_id"),
@@ -166,10 +136,10 @@ def _log_training_evaluation(*, tracking, tensorboard, summary: dict, step: int,
 def evaluate_checkpoints(
     *,
     checkpoint_paths,
+    config: dict,
     output_dir: Path,
     device: torch.device,
     run_id: str | None = None,
-    seed: int | None = None,
     log_metrics: bool = True,
     tracking=_UNSET,
     tensorboard=_UNSET,
@@ -189,7 +159,8 @@ def evaluate_checkpoints(
             raise ValueError(f"{name} must be a boolean")
     if reuse_vlm is not None and type(reuse_vlm) is not bool:
         raise ValueError("reuse_vlm must be a boolean")
-    entries = _validate_checkpoints(checkpoint_paths=checkpoint_paths, seed=seed)
+    protocol = evaluation_protocol(config=config)
+    entries = _validate_checkpoints(checkpoint_paths=checkpoint_paths, config=config)
     if run_id is None:
         run_id = "eval-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     _validate_run_id(run_id=run_id)
@@ -200,8 +171,6 @@ def evaluate_checkpoints(
     run_dir.mkdir(parents=True, exist_ok=True)
     trials_path = run_dir / "trials.jsonl"
     results_path = run_dir / "results.json"
-    config = entries[0]["state"]["config"]
-    protocol = entries[0]["protocol"]
     effective_reuse_vlm = config["rollout"]["reuse_vlm"] if reuse_vlm is None else reuse_vlm
     if type(effective_reuse_vlm) is not bool:
         raise ValueError("rollout.reuse_vlm must be a boolean")
@@ -416,6 +385,7 @@ def evaluate_training_run(*, config: dict, run_id: str, device: torch.device, tr
     checkpoint_paths = _training_run_checkpoint_paths(config=config, run_id=run_id)
     result = evaluate_checkpoints(
         checkpoint_paths=checkpoint_paths,
+        config=config,
         output_dir=PROJECT_ROOT / "outputs" / "evaluation",
         device=device,
         run_id=run_id,

@@ -134,8 +134,11 @@ def fake_trials(*, model, settings):
 class CheckpointEvaluationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.ckpt1 = make_checkpoint(path=self.root / "step_00000010.pt", step=10)
-        self.ckpt2 = make_checkpoint(path=self.root / "step_00000020.pt", step=20)
+        self.config = make_config()
+        self.ckpt1 = make_checkpoint(
+            path=self.root / "step_00000010.pt", step=10, config=self.config)
+        self.ckpt2 = make_checkpoint(
+            path=self.root / "step_00000020.pt", step=20, config=self.config)
 
     def test_serial_evaluation_writes_durable_trial_and_summary_records(self):
         events = []
@@ -169,6 +172,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
         ):
             result = evaluate_checkpoints(
                 checkpoint_paths=[self.ckpt1, self.ckpt2],
+                config=self.config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-run",
@@ -202,22 +206,75 @@ class CheckpointEvaluationTests(unittest.TestCase):
         self.assertIn("evaluation_run_id", lines[0])
         self.assertEqual(len(checkpoints[0]["sha256"]), 64)
 
-    def test_protocol_mismatch_rejects_before_policy_load(self):
+    def test_checkpoint_config_mismatch_rejects_before_policy_load(self):
+        mismatched_config = make_config()
+        mismatched_config["dataset"]["tasks"] = ["other_task"]
         mismatched = make_checkpoint(
             path=self.root / "other.pt",
             step=30,
-            config=make_config(seed=99),
+            config=mismatched_config,
         )
         with patch.object(checkpoint_evaluation, "load_policy") as load:
-            with self.assertRaisesRegex(ValueError, "protocol"):
+            with self.assertRaisesRegex(ValueError, "does not match evaluation config"):
                 evaluate_checkpoints(
                     checkpoint_paths=[self.ckpt1, mismatched],
+                    config=self.config,
                     output_dir=self.root / "evaluations",
                     device=torch.device("cpu"),
                     run_id="rejected",
                 )
             load.assert_not_called()
         self.assertFalse((self.root / "evaluations/rejected").exists())
+
+    def test_evaluation_config_overrides_checkpoint_rollout_provenance(self):
+        checkpoint_config = make_config()
+        checkpoint_config["rollout"]["execute_action_steps"] = 10
+        checkpoint = make_checkpoint(
+            path=self.root / "step_00000030.pt",
+            step=30,
+            config=checkpoint_config,
+        )
+        evaluation_config = make_config()
+        evaluation_config["rollout"]["execute_action_steps"] = 5
+        seen_settings = []
+
+        def evaluate_rollouts(
+            *,
+            model,
+            normalizer,
+            device,
+            task_files,
+            settings,
+            pool=None,
+            use_shared_memory=True,
+            use_soft_reset=True,
+            sticky_task_routing=True):
+            seen_settings.append(dict(settings))
+            return fake_trials(model=model, settings=settings)
+
+        with (
+            patch.object(
+                checkpoint_evaluation,
+                "load_policy",
+                return_value={
+                    "model": "policy-1",
+                    "normalizer": object(),
+                    "task_files": {"task_a": Path("a"), "task_b": Path("b")},
+                },
+            ),
+            patch.object(checkpoint_evaluation, "evaluate_rollouts", side_effect=evaluate_rollouts),
+        ):
+            result = evaluate_checkpoints(
+                checkpoint_paths=[checkpoint],
+                config=evaluation_config,
+                output_dir=self.root / "evaluations",
+                device=torch.device("cpu"),
+                run_id="override",
+                log_metrics=False,
+            )
+
+        self.assertEqual(seen_settings[0]["execute_action_steps"], 5)
+        self.assertEqual(result["results"]["protocol"]["execute_action_steps"], 5)
 
     def test_metrics_logged_to_tensorboard_and_wandb_under_eval_run_id(self):
         config = make_config(
@@ -248,6 +305,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             init.return_value.__enter__.return_value = fake_run
             result = evaluate_checkpoints(
                 checkpoint_paths=[ckpt],
+                config=config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-metrics",
@@ -316,6 +374,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             init.return_value.__enter__.return_value = fake_run
             evaluate_checkpoints(
                 checkpoint_paths=[first, second],
+                config=config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-multi",
@@ -347,6 +406,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(FileExistsError, "not empty"):
             evaluate_checkpoints(
                 checkpoint_paths=[self.ckpt1],
+                config=self.config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="existing",
@@ -651,11 +711,13 @@ class CheckpointEvaluationTests(unittest.TestCase):
         args = parse_args(argv=[
             "--checkpoint", "step_1.pt",
             "--checkpoint", "step_2.pt",
+            "--config", "configs/baseline.yaml",
             "--output-dir", "outputs/evaluations",
             "--run-id", "eval-test",
             "--seed", "7",
         ])
         self.assertEqual(args.checkpoint, [Path("step_1.pt"), Path("step_2.pt")])
+        self.assertEqual(args.config, Path("configs/baseline.yaml"))
         self.assertEqual(args.output_dir, Path("outputs/evaluations"))
         self.assertEqual(args.run_id, "eval-test")
         self.assertEqual(args.seed, 7)
@@ -693,6 +755,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
         ):
             evaluate_checkpoints(
                 checkpoint_paths=[self.ckpt1, self.ckpt2],
+                config=self.config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-p1-p2-on",
@@ -700,6 +763,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
             )
             evaluate_checkpoints(
                 checkpoint_paths=[self.ckpt1, self.ckpt2],
+                config=self.config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-p1-p2-off",
@@ -746,6 +810,7 @@ class CheckpointEvaluationTests(unittest.TestCase):
         ):
             evaluate_checkpoints(
                 checkpoint_paths=[self.ckpt1, self.ckpt2],
+                config=self.config,
                 output_dir=self.root / "evaluations",
                 device=torch.device("cpu"),
                 run_id="eval-reuse-vlm",

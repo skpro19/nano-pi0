@@ -422,6 +422,8 @@ def setup(
     }
     if rollout_eval:
         values["EVAL_RUN_ID"] = eval_run_id
+        checkpoint_step = state.get("checkpoint_step")
+        values["EVAL_CHECKPOINT_STEP"] = "" if checkpoint_step is None else str(checkpoint_step)
         values["PROFILE_ROLLOUTS"] = "yes" if state.get("profile_rollouts") else "no"
     if resume is not None:
         global_step = resume.get("global_step")
@@ -529,12 +531,15 @@ def launch(*, journal: Journal, state: dict, save: Callable[[], None]) -> None:
         tb_enabled = "yes" if state["tensorboard_enabled"] else "no"
         resume_enabled = "yes" if state.get("resume") else "no"
         eval_run_id = state.get("eval_run_id") or ""
+        checkpoint_step = state.get("checkpoint_step")
+        eval_checkpoint_step = "" if checkpoint_step is None else str(checkpoint_step)
         profile_rollouts = "yes" if state.get("profile_rollouts") else "no"
         benchmark_mode = "rollout_eval" if eval_run_id else ""
         script = (
             f"WANDB_ENABLED={wandb_enabled}\nTB_ENABLED={tb_enabled}\n"
             f"RESUME_ENABLED={resume_enabled}\n"
             f"EVAL_RUN_ID={shlex.quote(eval_run_id)}\n"
+            f"EVAL_CHECKPOINT_STEP={shlex.quote(eval_checkpoint_step)}\n"
             f"PROFILE_ROLLOUTS={profile_rollouts}\n"
             f"BENCHMARK_MODE={shlex.quote(benchmark_mode)}\n" + script
         )

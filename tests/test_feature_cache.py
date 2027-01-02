@@ -443,7 +443,7 @@ class FeatureCacheTests(unittest.TestCase):
             },
             log_every_n_steps=1,
             tensorboard={"enabled": False, "log_dir": str(self.root / "logs")},
-            wandb={"enabled": False, "project": "nano-pi0"},
+            wandb={"enabled": False, "project": "nano-pi0", "group": "test"},
         )
         # Validate the YAML-facing feature settings through the real loader.
         config_path = self.root / "config.yaml"

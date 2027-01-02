@@ -3,9 +3,12 @@
 import hashlib
 import json
 from pathlib import Path
-import re
 
-from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
+from nano_pi0.checkpoint_selection import (
+    checkpoint_step_from_filename,
+    select_checkpoint,
+    select_evaluation_snapshots,
+)
 from nano_pi0.constants import BENCHMARK_STATES
 from nano_pi0.training.config import EVALUATION_PROTOCOL_KEYS, dataset_paths
 from workflow_common import digest
@@ -15,25 +18,26 @@ CORE_FILES = ('manifest.json', 'results.json', 'trials.jsonl', 'best_checkpoint.
 
 
 def _evaluated_snapshots(*, proof: dict, config: dict) -> list[dict]:
-    """Mirror the trainer's snapshot order and exclusion of the early safety save."""
-    final = proof['global_step']
-    interval = config['checkpoint']['save_every_n_steps']
-    snapshots = []
-    for snapshot in sorted(proof['snapshots'], key=lambda item: item['filename']):
+    """Select proof snapshots using the shared training evaluation policy."""
+    snapshots = {}
+    for snapshot in proof['snapshots']:
         name = snapshot['filename']
-        match = re.fullmatch(r'step_(\d{8})\.pt', name)
-        if not match:
-            raise ValueError(f'Invalid evaluation snapshot: {name}')
-        step = int(match[1])
-        if not 1 <= step <= final:
-            raise ValueError(f'Evaluation snapshot outside training range: {name}')
-        if step == 1 and interval != 1 and final != 1:
-            continue
-        snapshots.append({**snapshot, 'step': step, 'checkpoint_run_id': proof['run_name']})
-    if not snapshots or snapshots[-1]['step'] != final:
-        raise ValueError('Missing final evaluation snapshot')
-    return evaluation_snapshots(
-        snapshots=snapshots, num_evaluations=config['rollout']['num_evaluations']
+        try:
+            step = checkpoint_step_from_filename(filename=name)
+        except ValueError:
+            raise ValueError(f'Invalid evaluation snapshot: {name}') from None
+        if step in snapshots:
+            raise ValueError(f'Duplicate evaluation snapshot: {name}')
+        snapshots[step] = {
+            **snapshot,
+            'step': step,
+            'checkpoint_run_id': proof['run_name'],
+        }
+    return select_evaluation_snapshots(
+        snapshots=snapshots,
+        final_step=proof['global_step'],
+        save_every_n_steps=config['checkpoint']['save_every_n_steps'],
+        num_evaluations=config['rollout']['num_evaluations'],
     )
 
 

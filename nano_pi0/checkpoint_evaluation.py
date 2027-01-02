@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import torch
 
-from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
+from nano_pi0.checkpoint_selection import (
+    checkpoint_step_from_filename,
+    select_checkpoint,
+    select_evaluation_snapshots,
+)
 from nano_pi0.inference import load_policy
 from nano_pi0.rollout_parallel import RolloutPool
 from nano_pi0.training.checkpoint import read_checkpoint
@@ -21,7 +24,6 @@ from nano_pi0.training.logging import tensorboard_writer
 from nano_pi0.training.rollout import evaluate_rollouts, summarize_rollouts
 from nano_pi0.training.tracking import wandb_writer
 
-CHECKPOINT_FILENAME = re.compile(r"^step_(\d{8})\.pt$")
 _UNSET = object()
 
 
@@ -340,32 +342,28 @@ def _training_run_checkpoint_paths(*, config: dict, run_id: str):
     """Select and validate the budgeted snapshots for one completed training run."""
     _validate_run_id(run_id=run_id)
     settings = config["checkpoint"]
-    num_steps = config["num_steps"]
-    interval = settings["save_every_n_steps"]
     checkpoint_dir = PROJECT_ROOT / settings["save_dir"] / run_id
     if not checkpoint_dir.is_dir():
         raise ValueError(f"Checkpoint directory does not exist: {checkpoint_dir}")
-    candidates = []
+    snapshots = {}
     for path in checkpoint_dir.iterdir():
-        match = CHECKPOINT_FILENAME.fullmatch(path.name)
-        if match is None or not path.is_file():
+        if not path.is_file():
             continue
-        step = int(match.group(1))
-        if not 1 <= step <= num_steps:
-            raise ValueError(f"Checkpoint {path.name} step {step} is outside 1..{num_steps}")
-        # CheckpointRun always publishes step 1 early; only score it when due by cadence or final.
-        if step == 1 and 1 % interval != 0 and step != num_steps:
+        try:
+            step = checkpoint_step_from_filename(filename=path.name)
+        except ValueError:
             continue
-        candidates.append((step, path))
-    candidates.sort(key=lambda item: item[0])
-    if not any(step == num_steps for step, _ in candidates):
-        raise ValueError(f"Missing final checkpoint for step {num_steps} in {checkpoint_dir}")
-    paths = []
-    # Apply the budget before reading any large checkpoint payloads.
-    selected = evaluation_snapshots(
-        snapshots=candidates, num_evaluations=config["rollout"]["num_evaluations"]
+        snapshots[step] = path
+    # Apply the shared eligibility and num_evaluations budget before reading large files.
+    selected = select_evaluation_snapshots(
+        snapshots=snapshots,
+        final_step=config["num_steps"],
+        save_every_n_steps=settings["save_every_n_steps"],
+        num_evaluations=config["rollout"]["num_evaluations"],
     )
-    for step, path in selected:
+    paths = []
+    for path in selected:
+        step = checkpoint_step_from_filename(filename=path.name)
         state = read_checkpoint(path)
         if state.get("run_id") != run_id:
             raise ValueError(

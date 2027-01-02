@@ -50,11 +50,12 @@ Add `--plan` to validate git, config, and arguments without Vast/AWS calls.
   Setup still verifies the pinned repository commit, dataset, LIBERO
   `.pruned_init` states, and pinned `SmolVLM2` snapshot.
 - The remote runner executes `scripts/vast_eval.py`, which downloads either the
-  requested single snapshot or up to `rollout.num_evaluations` snapshots from S3,
-  validates every checkpoint against `FORMAT_VERSION` and against the evaluation
-  config's dataset/model/VLM identity before model allocation, and writes
-  `protocol.json`, `results.json`, and `SHA256SUMS` under
-  `outputs/vast-eval/<eval_run_name>/`.
+  requested single snapshot or the `rollout.num_evaluations` snapshots selected
+  by the same eligibility/budget API as training auto-evaluation (including
+  excluding the early step-1 safety save), validates every checkpoint against
+  `FORMAT_VERSION` and against the evaluation config's dataset/model/VLM identity
+  before model allocation, and writes `protocol.json`, `results.json`, and
+  `SHA256SUMS` under `outputs/vast-eval/<eval_run_name>/`.
 - The backup service syncs results (excluding re-downloaded checkpoints) to
   `s3://nano-pi0/runs/<eval_run_name>/vast-eval/` and publishes a `rollout_eval`
   final proof. The local watcher verifies all SHA-256 digests before destroying

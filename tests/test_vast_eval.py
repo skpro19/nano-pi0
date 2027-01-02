@@ -231,6 +231,9 @@ class VastEvalScriptTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config_path = _write_minimal_config(path=root / "train.yaml")
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            config["num_steps"] = 5000
+            config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
             fake_ckpt = root / "step_00005000.pt"
             fake_ckpt.write_bytes(b"ckpt")
             seen = {}
@@ -287,7 +290,7 @@ class VastEvalScriptTests(unittest.TestCase):
             root = Path(tmp)
             config_path = root / "train.yaml"
             config_path.write_text(
-                (REPO / "configs/baseline-exec5.yaml").read_text(encoding="utf-8"),
+                (REPO / "configs/baseline-execute-action-steps/baseline-exec5.yaml").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
             fake_ckpt = root / "step_00070000.pt"
@@ -405,6 +408,61 @@ class VastEvalRunnerTests(unittest.TestCase):
             self.assertIn("--source-run-id src-run", arguments)
             self.assertIn("--checkpoint-step 70000", arguments)
             self.assertNotIn("--profile-rollouts", arguments)
+
+
+    def test_standard_eval_uses_training_snapshot_budget(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = _write_minimal_config(path=root / "train.yaml")
+            fake_ckpt = root / "step_00100000.pt"
+            fake_ckpt.write_bytes(b"ckpt")
+            all_snapshots = [(1, "step_00000001.pt")] + [
+                (step, f"step_{step:08d}.pt") for step in range(200, 100001, 200)
+            ]
+            downloaded = {}
+
+            def fake_download(*, source_run_id, filenames, destination):
+                downloaded["filenames"] = list(filenames)
+                return [fake_ckpt]
+
+            def fake_eval(
+                    *, checkpoint_paths, config, output_dir, device, run_id, log_metrics, reuse_vlm=None):
+                return {
+                    "run_id": run_id,
+                    "run_dir": str(output_dir / run_id),
+                    "results": {
+                        "run_id": run_id,
+                        "protocol": {},
+                        "checkpoints": [{
+                            "checkpoint": str(fake_ckpt),
+                            "filename": fake_ckpt.name,
+                            "step": 100000,
+                            "sha256": "a" * 64,
+                            "protocol": {},
+                            "duration_sec": 10.0,
+                            "summary": {
+                                "overall": {"success_rate": 0.5, "successes": 1, "trials": 2},
+                                "per_task": {"t1": {"success_rate": 0.5, "successes": 1, "trials": 2}},
+                            },
+                        }],
+                    },
+                }
+
+            with (
+                patch.object(vast_eval, "_list_s3_snapshots", return_value=all_snapshots),
+                patch.object(vast_eval, "_download_checkpoints", side_effect=fake_download),
+                patch.object(vast_eval.torch.cuda, "is_available", return_value=True),
+                patch.object(vast_eval, "evaluate_checkpoints", side_effect=fake_eval),
+            ):
+                rc = vast_eval.main(argv=[
+                    "--config", str(config_path),
+                    "--source-run-id", "src-run",
+                    "--output-root", str(root / "out"),
+                ])
+            self.assertEqual(rc, 0)
+            expected = [f"step_{step:08d}.pt" for step in range(5000, 100001, 5000)]
+            self.assertEqual(downloaded["filenames"], expected)
+            self.assertNotIn("step_00000001.pt", downloaded["filenames"])
 
 
 if __name__ == "__main__":

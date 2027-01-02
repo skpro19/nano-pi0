@@ -19,8 +19,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from nano_pi0.checkpoint_evaluation import CHECKPOINT_FILENAME, evaluate_checkpoints
-from nano_pi0.checkpoint_selection import evaluation_snapshots, select_checkpoint
+from nano_pi0.checkpoint_evaluation import evaluate_checkpoints
+from nano_pi0.checkpoint_selection import (
+    checkpoint_step_from_filename,
+    evaluation_snapshots,
+    select_checkpoint,
+    select_evaluation_snapshots,
+)
 from nano_pi0.training.checkpoint import read_checkpoint
 from nano_pi0.training.config import evaluation_protocol, load_config
 
@@ -140,9 +145,11 @@ def _list_s3_snapshots(
         if not parts:
             continue
         filename = parts[-1]
-        match = CHECKPOINT_FILENAME.fullmatch(filename)
-        if match is not None:
-            snapshots.append((int(match.group(1)), filename))
+        try:
+            step = checkpoint_step_from_filename(filename=filename)
+        except ValueError:
+            continue
+        snapshots.append((step, filename))
     snapshots.sort(key=lambda item: item[0])
     if checkpoint_step is not None:
         selected = [item for item in snapshots if item[0] == checkpoint_step]
@@ -354,14 +361,16 @@ def main(*, argv: list[str] | None = None) -> int:
         source_run_id=args.source_run_id,
         checkpoint_step=args.checkpoint_step,
     )
-    budgeted = (
-        all_snapshots
-        if args.checkpoint_step is not None
-        else evaluation_snapshots(
-            snapshots=all_snapshots,
+    if args.checkpoint_step is not None:
+        budgeted = all_snapshots
+    else:
+        # Use the same eligibility and num_evaluations budget as training auto-evaluation.
+        budgeted = select_evaluation_snapshots(
+            snapshots={step: (step, filename) for step, filename in all_snapshots},
+            final_step=config["num_steps"],
+            save_every_n_steps=config["checkpoint"]["save_every_n_steps"],
             num_evaluations=config["rollout"]["num_evaluations"],
         )
-    )
     filenames = [filename for _, filename in budgeted]
     print(f"Downloading {len(filenames)} checkpoints from {args.source_run_id}...", flush=True)
     local_checkpoints = _download_checkpoints(

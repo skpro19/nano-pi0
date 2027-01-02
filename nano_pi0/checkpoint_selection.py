@@ -2,7 +2,10 @@
 
 import hashlib
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
+
+CHECKPOINT_FILENAME = re.compile(r"^step_(\d{8})\.pt$")
 
 
 def evaluation_snapshots(*, snapshots: list, num_evaluations: int) -> list:
@@ -11,6 +14,41 @@ def evaluation_snapshots(*, snapshots: list, num_evaluations: int) -> list:
         raise ValueError("rollout.num_evaluations must be a positive integer")
     count = min(num_evaluations, len(snapshots))
     return [snapshots[i * len(snapshots) // count - 1] for i in range(1, count + 1)]
+
+
+def checkpoint_step_from_filename(*, filename: str) -> int:
+    """Parse one canonical step_XXXXXXXX.pt checkpoint filename."""
+    match = CHECKPOINT_FILENAME.fullmatch(filename)
+    if match is None:
+        raise ValueError(f"Invalid checkpoint filename: {filename}")
+    return int(match.group(1))
+
+
+def select_evaluation_snapshots(
+    *,
+    snapshots: dict[int, object],
+    final_step: int,
+    save_every_n_steps: int,
+    num_evaluations: int) -> list:
+    """Select a run's evaluation snapshots using the training auto-eval policy."""
+    if type(final_step) is not int or final_step < 1:
+        raise ValueError("final_step must be a positive integer")
+    if type(save_every_n_steps) is not int or save_every_n_steps < 1:
+        raise ValueError("save_every_n_steps must be a positive integer")
+    steps = sorted(snapshots)
+    outside = [step for step in steps if not 1 <= step <= final_step]
+    if outside:
+        raise ValueError(
+            f"Evaluation snapshot step {outside[0]} is outside 1..{final_step}")
+    # CheckpointRun publishes step 1 early; only evaluate it when due by cadence or final.
+    eligible = [
+        step for step in steps
+        if not (step == 1 and save_every_n_steps != 1 and final_step != 1)
+    ]
+    if final_step not in eligible:
+        raise ValueError(f"Missing final checkpoint for step {final_step}")
+    selected = evaluation_snapshots(snapshots=eligible, num_evaluations=num_evaluations)
+    return [snapshots[step] for step in selected]
 
 
 def _checkpoint_scores(*, record: dict) -> dict:
